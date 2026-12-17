@@ -1,0 +1,12 @@
+{
+  "general": {
+    "active_effect": "ribbons",
+    "wallpaper_mode": "desktop"
+  },
+  "text": {
+    "title_size": 40,
+    "artist_size": 30,
+    "font_family_title": "Segoe UI Semibold",
+    "font_family_artist": "Segoe UI"
+  }
+}
