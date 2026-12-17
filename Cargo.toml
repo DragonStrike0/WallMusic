@@ -43,8 +43,6 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-[build-dependencies]
-embed-manifest = "1.5.1"
 
 [profile.release]
 opt-level = 3

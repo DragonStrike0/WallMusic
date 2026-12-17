@@ -104,6 +104,15 @@ pub fn card_event(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     })
 }
 
+/// The icon embedded in the exe (assets/wallmusic.ico, see build.rs), at the small-icon size.
+fn app_icon() -> HICON {
+    unsafe {
+        let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        LoadImageW(inst, PCWSTR(1 as _), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_else(|_| make_icon())
+    }
+}
+
 fn make_icon() -> HICON {
     // Cyan disc with three white bars, 4x4 supersampled.
     const S: i32 = 32;
@@ -366,7 +375,7 @@ impl App {
     fn events(&mut self, ev: u32) {
         if ev & EV_QUIT != 0 { self.quit = true; }
         if ev & EV_TASKBAR != 0 {
-            add_tray(self.tray, make_icon());
+            add_tray(self.tray, app_icon());
             if self.embedded() || self.waiting_desktop > 0 {
                 // Explorer restarted: wait for the desktop before rebuilding.
                 self.destroy_screens();
@@ -499,7 +508,7 @@ pub fn run() {
         // A hidden top-level window (not message-only) so it receives TaskbarCreated and WM_DISPLAYCHANGE broadcasts.
         let tray = CreateWindowExW(WS_EX_TOOLWINDOW, w!("WallMusicTray"), w!("WallMusic"), WS_POPUP, 0, 0, 0, 0, None, None, inst, None).unwrap();
         TASKBAR_CREATED.with(|c| c.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
-        add_tray(tray, make_icon());
+        add_tray(tray, app_icon());
 
         let gpu = match Gpu::new() {
             Ok(g) => g,
