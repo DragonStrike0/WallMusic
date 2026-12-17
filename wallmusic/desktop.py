@@ -1,4 +1,5 @@
 import logging
+import time
 
 import win32api
 import win32con
@@ -17,16 +18,27 @@ def find_wallpaper_host():
     if not progman:
         return None
     try:
+        # A single (0xD, 1): Explorer reference-counts this message, a following (0, 0) RELEASES the
+        # wallpaper layer it just created (that is what hid our window behind the normal wallpaper).
         win32gui.SendMessageTimeout(progman, 0x052C, 0xD, 0x1, win32con.SMTO_NORMAL, 1000)
-        win32gui.SendMessageTimeout(progman, 0x052C, 0, 0, win32con.SMTO_NORMAL, 1000)
     except Exception as e:
         log.warning("Progman ne répond pas : %s", e)
 
-    defview = win32gui.FindWindowEx(progman, 0, "SHELLDLL_DefView", None)
-    child_worker = win32gui.FindWindowEx(progman, 0, "WorkerW", None)
-    if defview and child_worker:
-        return progman, defview
+    for _ in range(10):  # the layer appears asynchronously
+        defview = win32gui.FindWindowEx(progman, 0, "SHELLDLL_DefView", None)
+        child_worker = win32gui.FindWindowEx(progman, 0, "WorkerW", None)
+        if defview and child_worker:
+            return progman, defview  # Windows 11 24H2+ ("raised desktop")
+        if _classic_workerw():
+            break
+        time.sleep(0.1)
 
+    w = _classic_workerw()
+    return (w, None) if w else None
+
+
+def _classic_workerw():
+    """Classic layout: the WorkerW right after the top-level window that holds SHELLDLL_DefView."""
     found = []
 
     def enum(hwnd, _):
@@ -37,64 +49,109 @@ def find_wallpaper_host():
         return True
 
     win32gui.EnumWindows(enum, None)
-    return (found[0], None) if found else None
+    return found[0] if found else None
 
 
-def _ensure_layered(hwnd):
-    ex = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
-    if not ex & win32con.WS_EX_LAYERED:
-        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex | win32con.WS_EX_LAYERED)
-        win32gui.SetLayeredWindowAttributes(hwnd, 0, 255, win32con.LWA_ALPHA)
-        return True
-    return False
+_HOLDER_CLASS = "WallMusicHolder"
+_holder_registered = False
+_NOZ = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE
+
+
+def _holder_wndproc(hwnd, msg, wp, lp):
+    return win32gui.DefWindowProc(hwnd, msg, wp, lp)
+
+
+def _register_holder():
+    global _holder_registered
+    if _holder_registered:
+        return
+    wc = win32gui.WNDCLASS()
+    wc.lpszClassName = _HOLDER_CLASS
+    wc.lpfnWndProc = _holder_wndproc
+    wc.hInstance = win32api.GetModuleHandle(None)
+    wc.hbrBackground = win32gui.GetStockObject(win32con.BLACK_BRUSH)
+    win32gui.RegisterClass(wc)
+    _holder_registered = True
+
+
+def _children(parent):
+    out = []
+    c = win32gui.GetWindow(parent, win32con.GW_CHILD)
+    while c:
+        out.append(c)
+        c = win32gui.GetWindow(c, win32con.GW_HWNDNEXT)
+    return out
 
 
 def keep_embedded(hwnd, host):
-    """24H2+: our window must stay layered and sit between the icons (SHELLDLL_DefView) and the
-    wallpaper (WorkerW), otherwise Windows draws the normal wallpaper over it. Returns True if fixed."""
-    if not host or not host[1]:
+    """Raised desktop (24H2+): the holder must stay between the icons (SHELLDLL_DefView) and the wallpaper
+    (WorkerW); Explorer may recreate or raise its WorkerW. Returns True if something was fixed."""
+    if not host or len(host) < 3 or not host[2]:
         return False
-    progman, defview = host
-    fixed = _ensure_layered(hwnd)
-    order = []
-    c = win32gui.GetWindow(progman, win32con.GW_CHILD)
-    while c:
-        order.append(c)
-        c = win32gui.GetWindow(c, win32con.GW_HWNDNEXT)
-    workers = [w for w in order if win32gui.GetClassName(w) == "WorkerW"]
-    if hwnd not in order:
-        return fixed
-    flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE
-    if defview in order and order.index(hwnd) < order.index(defview):
-        win32gui.SetWindowPos(hwnd, defview, 0, 0, 0, 0, flags)  # under the icons
+    progman, defview, holder = host
+    order = _children(progman)
+    if holder not in order:
+        return False
+    fixed = False
+    if defview in order and order.index(holder) < order.index(defview):
+        win32gui.SetWindowPos(holder, defview, 0, 0, 0, 0, _NOZ)
         fixed = True
-    for w in workers:  # the wallpaper goes below us
-        if order.index(w) < order.index(hwnd):
-            win32gui.SetWindowPos(w, hwnd, 0, 0, 0, 0, flags)
+    for w in order:
+        if win32gui.GetClassName(w) == "WorkerW" and order.index(w) < order.index(holder):
+            win32gui.SetWindowPos(w, win32con.HWND_BOTTOM, 0, 0, 0, 0, _NOZ)
             fixed = True
     return fixed
 
 
 def embed_window(hwnd, rect, host=None):
-    """Puts hwnd behind the desktop icons at the screen rect. Returns the host (parent, insert_after) or None."""
+    """Puts hwnd behind the desktop icons at the screen rect.
+    Returns the host (parent, insert_after, holder) or None.
+    Raised desktop (Windows 11 24H2+): Progman only composes LAYERED children created as children, so we
+    create a layered holder inside Progman and put our (plain) window inside it. Converting an existing
+    window to a layered child is not drawn on recent builds (tested on 26300).
+    Classic desktop: our window becomes a child of the WorkerW behind the icons."""
     host = host or find_wallpaper_host()
     if not host:
         return None
     parent, insert_after = host
-    if insert_after:  # 24H2+: Progman composes its children, the window must be layered
-        _ensure_layered(hwnd)
-    style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
-    win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, (style & ~win32con.WS_POPUP) | win32con.WS_CHILD)
-    win32gui.SetParent(hwnd, parent)
-    # Child coordinates are relative to the host, which starts at the virtual-screen origin.
     vx = win32api.GetSystemMetrics(win32con.SM_XVIRTUALSCREEN)
     vy = win32api.GetSystemMetrics(win32con.SM_YVIRTUALSCREEN)
-    win32gui.SetWindowPos(hwnd, insert_after or 0, rect.x() - vx, rect.y() - vy, rect.width(), rect.height(),
-                          win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW |
-                          (0 if insert_after else win32con.SWP_NOZORDER))
-    keep_embedded(hwnd, host)
-    log.info("Fond animé placé derrière les icônes du bureau (%s)", "24H2+" if insert_after else "classique")
-    return host
+    x, y, w, h = rect.x() - vx, rect.y() - vy, rect.width(), rect.height()
+
+    style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
+    win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, (style & ~win32con.WS_POPUP) | win32con.WS_CHILD)
+
+    if insert_after:
+        _register_holder()
+        holder = win32gui.CreateWindowEx(
+            win32con.WS_EX_LAYERED | win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE,
+            _HOLDER_CLASS, "WallMusic", win32con.WS_CHILD | win32con.WS_CLIPSIBLINGS | win32con.WS_CLIPCHILDREN,
+            x, y, w, h, parent, 0, win32api.GetModuleHandle(None), None)
+        win32gui.SetLayeredWindowAttributes(holder, 0, 255, win32con.LWA_ALPHA)
+        win32gui.SetParent(hwnd, holder)
+        win32gui.SetWindowPos(hwnd, 0, 0, 0, w, h, win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE |
+                              win32con.SWP_SHOWWINDOW)
+        win32gui.SetWindowPos(holder, insert_after, 0, 0, 0, 0, _NOZ)
+        win32gui.ShowWindow(holder, win32con.SW_SHOWNA)
+        host = (parent, insert_after, holder)
+        keep_embedded(hwnd, host)
+        log.info("Fond animé placé derrière les icônes du bureau (24H2+)")
+        return host
+
+    win32gui.SetParent(hwnd, parent)
+    win32gui.SetWindowPos(hwnd, 0, x, y, w, h, win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW |
+                          win32con.SWP_NOZORDER)
+    log.info("Fond animé placé derrière les icônes du bureau (classique)")
+    return (parent, None, None)
+
+
+def release(host):
+    """Destroy our holder (the Qt window inside goes with it)."""
+    try:
+        if host and len(host) > 2 and host[2] and win32gui.IsWindow(host[2]):
+            win32gui.DestroyWindow(host[2])
+    except Exception:
+        pass
 
 
 def host_alive(host):

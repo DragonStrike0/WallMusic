@@ -107,6 +107,8 @@ class MainController:
 
     def rebuild_visualizers(self, reason):
         log.info("Recréation du fond animé (%s)", reason)
+        for v in self.visualizers:
+            v.release()
         self.destroy_visualizers()
         QTimer.singleShot(500, self.create_visualizers)
 
@@ -257,6 +259,8 @@ class MainController:
         self.audio.wait(3000)
         self.bridge.wait(3000)
         embedded = any(v.embedded for v in self.visualizers)
+        for v in self.visualizers:
+            v.release()
         self.destroy_visualizers()
         self.tray.hide()
         if embedded:

@@ -62,9 +62,6 @@ class BackgroundVisualizer(QWidget):
         self.show()
 
         if CONFIG["general"].get("wallpaper_mode", "desktop") == "desktop":
-            # Opacity < 1 makes Qt keep the window layered itself (it strips a style set behind its back);
-            # Windows 11 24H2 only draws layered windows inside the desktop.
-            self.setWindowOpacity(0.999)
             self.host = desktop.embed_window(int(self.winId()), self.screen_rect)
         if not self.host:
             desktop.push_to_bottom(int(self.winId()))
@@ -108,6 +105,11 @@ class BackgroundVisualizer(QWidget):
         self.dead = True
         self.timer.stop()
         self.check_timer.stop()
+
+    def release(self):
+        """Normal close: remove our holder from the desktop."""
+        self.kill()
+        desktop.release(self.host)
 
     def check_state(self):
         if self.dead:
