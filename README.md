@@ -2,7 +2,27 @@
 
 Fond d'écran animé pour Windows qui réagit à la musique en cours : couleurs tirées de la pochette, effets qui suivent la basse, les médiums, les aigus et le tempo, et paroles synchronisées.
 
-## Lancer
+## Version Rust (recommandée)
+
+Le dossier `wallmusic-rs/` est une réécriture complète en Rust, avec Direct3D 11 pour les effets et Direct2D pour la carte. On obtient un seul `.exe` d'environ 0,7 Mo, sans Python ni dépendance. Mesuré à 60 images/s sur un écran 2880×1800 :
+
+| | Python (PyQt5) | Rust |
+|---|---|---|
+| Mémoire | ~125 Mo | ~32 Mo privés |
+| CPU | 25 à 45 % d'un cœur à 30 fps | 6 à 15 % d'un cœur à 60 fps |
+
+```powershell
+powershell -ExecutionPolicy Bypass -File wallmusic-rs\build.ps1   # produit wallmusic-rs\dist\WallMusic.exe
+```
+
+Elle relit le même `config.json`, placé à côté de l'exe. Changements par rapport à la version Python :
+
+- Plus aucune particule (les points blancs).
+- Les rubans et la nébuleuse réagissent en douceur : ils suivent une basse lissée (montée en 0,25 s, retombée en 0,9 s), au lieu de sauter à chaque coup.
+
+## Version Python
+
+### Lancer
 
 ```powershell
 .venv1\Scripts\pythonw.exe main.py      # sans console

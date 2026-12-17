@@ -1,0 +1,560 @@
+//! Main loop, tray icon and menu, screens, watchdog.
+use crate::audio::{self, AudioState};
+use crate::card::{Action, Card};
+use crate::config::{self, Config};
+use crate::desktop::{self, Placement};
+use crate::image::{self, Palette};
+use crate::lyrics;
+use crate::media::{self, Cmd};
+use crate::render::{EffectState, Gpu, Surface, EFFECTS};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const INTENSITIES: [(&str, f32); 3] = [("Douce", 0.6), ("Normale", 1.0), ("Forte", 1.6)];
+const FPS_CHOICES: [u32; 4] = [24, 30, 50, 60];
+const WM_TRAY: u32 = WM_APP + 1;
+
+// Events from the hidden window, handled by the main loop (never re-entrantly).
+const EV_MENU: u32 = 1;
+const EV_TASKBAR: u32 = 2;
+const EV_DISPLAY: u32 = 4;
+const EV_QUIT: u32 = 8;
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static EVENTS: Cell<u32> = const { Cell::new(0) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+}
+
+struct Screen {
+    place: Placement,
+    surf: Surface,
+    rect: RECT,
+    fx: EffectState,
+}
+
+enum Change { Effect(String), Track(Option<Arc<Vec<u8>>>) }
+
+struct App {
+    cfg: Config,
+    gpu: Gpu,
+    screens: Vec<Screen>,
+    card: Card,
+    audio_rx: audio::Shared,
+    astate: AudioState,
+    media: media::Shared,
+    cmd: Sender<Cmd>,
+    lyr_slot: lyrics::Shared,
+    lyr: (u64, lyrics::Lines),
+    lyr_due: Option<(Instant, u64)>,
+    pal: Palette,
+    pal_target: Palette,
+    track_seen: u64,
+    last_playing: Instant,
+    pending: Option<Change>,
+    tray: HWND,
+    waiting_desktop: u32,
+    rebuild_at: Option<Instant>,
+    last: Instant,
+    next_frame: Instant,
+    next_card: Instant,
+    next_watch: Instant,
+    stop: Arc<AtomicBool>,
+    quit: bool,
+    monitors: Vec<RECT>,
+    frames: u64,
+    started: Instant,
+}
+
+unsafe extern "system" fn tray_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let add = |e: u32| EVENTS.with(|c| c.set(c.get() | e));
+    match msg {
+        WM_TRAY => {
+            let ev = (lp.0 & 0xffff) as u32;
+            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU || ev == WM_LBUTTONUP { add(EV_MENU); }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => { add(EV_DISPLAY); LRESULT(0) }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => { if wp.0 != 0 { add(EV_QUIT); } LRESULT(0) }
+        WM_CLOSE => { add(EV_QUIT); LRESULT(0) }
+        _ if msg != 0 && msg == TASKBAR_CREATED.with(|c| c.get()) => { add(EV_TASKBAR); LRESULT(0) }
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+/// Mouse messages of the card window (called from its window procedure).
+pub fn card_event(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    APP.with(|a| {
+        let Ok(mut g) = a.try_borrow_mut() else { return false };
+        let Some(app) = g.as_mut() else { return false };
+        let (handled, act) = app.card.mouse(msg, wp, lp);
+        if let Some(act) = act { app.card_action(act); }
+        handled
+    })
+}
+
+fn make_icon() -> HICON {
+    // Cyan disc with three white bars, 4x4 supersampled.
+    const S: i32 = 32;
+    let mut px = vec![0u32; (S * S) as usize];
+    for y in 0..S {
+        for x in 0..S {
+            let (mut a_disc, mut a_bar) = (0u32, 0u32);
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let (fx, fy) = (x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0);
+                    let inside = (fx - 16.0).powi(2) + (fy - 16.0).powi(2) <= 14.0 * 14.0;
+                    if !inside { continue; }
+                    a_disc += 1;
+                    for (i, hgt) in [8.0f32, 16.0, 11.0].iter().enumerate() {
+                        let bx = 8.0 + i as f32 * 6.0;
+                        if fx >= bx && fx < bx + 4.0 && (fy - 16.0).abs() < hgt / 2.0 { a_bar += 1; }
+                    }
+                }
+            }
+            let a = a_disc * 255 / 16;
+            let wb = a_bar * 255 / 16; // white share (premultiplied)
+            let mix = |c: u32| (c * (a - wb.min(a)) / 255 + wb).min(255);
+            let (r, g, b) = (mix(0), mix(220), mix(255));
+            px[(y * S + x) as usize] = (a << 24) | (r * a / 255) << 16 | (g * a / 255) << 8 | (b * a / 255);
+        }
+    }
+    unsafe {
+        let color = CreateBitmap(S, S, 1, 32, Some(px.as_ptr() as _));
+        let mask = CreateBitmap(S, S, 1, 1, None);
+        let info = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&info).unwrap_or_default();
+        let _ = DeleteObject(color);
+        let _ = DeleteObject(mask);
+        icon
+    }
+}
+
+fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY, ..Default::default() };
+    let tip: Vec<u16> = "WallMusic".encode_utf16().collect();
+    nid.szTip[..tip.len()].copy_from_slice(&tip);
+    nid
+}
+
+fn add_tray(hwnd: HWND, icon: HICON) {
+    let mut nid = tray_data(hwnd);
+    nid.hIcon = icon;
+    unsafe { let _ = Shell_NotifyIconW(NIM_ADD, &nid); }
+}
+
+fn open(path: &std::path::Path, with: Option<&str>) {
+    unsafe {
+        let p = HSTRING::from(path.as_os_str());
+        match with {
+            Some(exe) => ShellExecuteW(None, w!("open"), &HSTRING::from(exe), &p, PCWSTR::null(), SW_SHOWNORMAL),
+            None => ShellExecuteW(None, w!("open"), &p, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL),
+        };
+    }
+}
+
+impl App {
+    fn effect(&self) -> String {
+        let k = self.cfg.effect_key();
+        if EFFECTS.iter().any(|(e, _)| *e == k) { k.to_string() } else { "ribbon".into() }
+    }
+
+    fn create_screens(&mut self) {
+        let desktop_mode = self.cfg.general.wallpaper_mode != "window";
+        self.monitors = desktop::monitors();
+        for rect in self.monitors.clone() {
+            let Some(place) = desktop::create_wallpaper_window(rect, desktop_mode) else { continue };
+            let (w, h) = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
+            let scale = self.cfg.render_scale(w as i32, h as i32);
+            match self.gpu.create_surface(place.render, w, h, scale) {
+                Ok(surf) => {
+                    crate::info!("Écran {}x{} rendu en {}x{}", w, h, surf.w, surf.h);
+                    self.screens.push(Screen { place, surf, rect, fx: EffectState::default() });
+                }
+                Err(e) => { crate::warn!("Swap chain : {e}"); desktop::destroy(&place); }
+            }
+        }
+    }
+
+    fn destroy_screens(&mut self) {
+        for s in self.screens.drain(..) {
+            drop(s.surf);
+            desktop::destroy(&s.place);
+        }
+    }
+
+    fn embedded(&self) -> bool { self.screens.iter().any(|s| s.place.host.is_some()) }
+
+    fn card_action(&mut self, act: Action) {
+        match act {
+            Action::Prev => { let _ = self.cmd.send(Cmd::Prev); }
+            Action::Next => { let _ = self.cmd.send(Cmd::Next); }
+            Action::PlayPause => { let _ = self.cmd.send(Cmd::PlayPause); }
+            Action::Seek(f) => {
+                let mut m = self.media.lock().unwrap();
+                let pos = f as f64 * m.dur;
+                m.pos = pos;
+                m.at = Some(Instant::now());
+                let _ = self.cmd.send(Cmd::Seek(pos));
+            }
+            Action::Moved(x, y) => { self.cfg.card.x = Some(x); self.cfg.card.y = Some(y); self.cfg.save(); }
+        }
+    }
+
+    fn set_effect(&mut self, key: &str) {
+        self.cfg.general.active_effect = key.to_string();
+        self.cfg.save();
+        self.begin_change(Change::Effect(key.to_string()));
+    }
+
+    /// Snapshot the current frame, then apply the change after it (crossfade).
+    fn begin_change(&mut self, c: Change) {
+        if self.pending.is_some() { self.apply_change(); }
+        for s in &mut self.screens { s.surf.want_snapshot = true; }
+        self.pending = Some(c);
+        self.next_frame = Instant::now();
+    }
+
+    fn apply_change(&mut self) {
+        match self.pending.take() {
+            Some(Change::Effect(k)) => {
+                self.gpu.set_effect(&k);
+                for s in &mut self.screens { s.fx = EffectState::default(); }
+            }
+            Some(Change::Track(cover)) => {
+                let pal = self.gpu.set_cover(cover.as_deref().map(|v| v.as_slice()));
+                self.card.set_cover(cover.as_deref().map(|v| v.as_slice()));
+                self.pal_target = pal.unwrap_or_default();
+                self.card.target_bg = image::card_color(self.pal_target.main);
+            }
+            None => {}
+        }
+    }
+
+    fn menu(&mut self) {
+        unsafe {
+            let m = CreatePopupMenu().unwrap();
+            let add = |menu: HMENU, id: usize, label: &str, checked: bool| {
+                let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(menu, flags, id, &HSTRING::from(label));
+            };
+            let sub = |label: &str| {
+                let s = CreatePopupMenu().unwrap();
+                let _ = AppendMenuW(m, MF_POPUP, s.0 as usize, &HSTRING::from(label));
+                s
+            };
+            let eff = self.effect();
+            let s = sub("Effet");
+            for (i, (k, label)) in EFFECTS.iter().enumerate() { add(s, 100 + i, label, *k == eff); }
+            let s = sub("Intensité");
+            let cur = INTENSITIES.iter().map(|x| x.1).min_by(|a, b| (a - self.cfg.general.intensity).abs().partial_cmp(&(b - self.cfg.general.intensity).abs()).unwrap()).unwrap();
+            for (i, (label, v)) in INTENSITIES.iter().enumerate() { add(s, 200 + i, label, *v == cur); }
+            let s = sub("Images par seconde");
+            for (i, n) in FPS_CHOICES.iter().enumerate() { add(s, 300 + i, &n.to_string(), *n == self.cfg.general.fps); }
+            let sep = || { let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null()); };
+            sep();
+            add(m, 400, "Afficher la carte", self.cfg.card.visible);
+            add(m, 401, "Carte au premier plan", self.cfg.card.always_on_top);
+            add(m, 402, "Replacer la carte en bas à droite", false);
+            sep();
+            add(m, 410, "Paroles", self.cfg.lyrics.enabled);
+            add(m, 411, "Paroles sur le fond d'écran", self.cfg.lyrics.on_wallpaper);
+            sep();
+            add(m, 430, "Démarrer avec Windows", crate::autostart::is_enabled());
+            add(m, 440, "Recharger la config", false);
+            add(m, 441, "Éditer la config", false);
+            add(m, 442, "Ouvrir le journal", false);
+            sep();
+            add(m, 499, "Quitter", false);
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.tray);
+            let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, self.tray, None).0 as usize;
+            let _ = PostMessageW(self.tray, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(m);
+            self.menu_command(id);
+        }
+    }
+
+    fn menu_command(&mut self, id: usize) {
+        match id {
+            100..=199 if id - 100 < EFFECTS.len() => self.set_effect(EFFECTS[id - 100].0),
+            200..=299 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.cfg.save(); }
+            300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.cfg.save(); }
+            400 => {
+                self.cfg.card.visible = !self.cfg.card.visible;
+                self.last_playing = Instant::now(); // don't auto-hide right away
+                self.cfg.save();
+            }
+            401 => { self.cfg.card.always_on_top = !self.cfg.card.always_on_top; self.card.set_on_top(self.cfg.card.always_on_top); self.cfg.save(); }
+            402 => { self.cfg.card.x = None; self.cfg.card.y = None; self.cfg.save(); self.card.restore_position(&self.cfg); }
+            410 => {
+                self.cfg.lyrics.enabled = !self.cfg.lyrics.enabled;
+                self.cfg.save();
+                self.lyr = (0, Vec::new());
+                if self.cfg.lyrics.enabled { self.lyr_due = Some((Instant::now(), self.track_seen)); }
+            }
+            411 => { self.cfg.lyrics.on_wallpaper = !self.cfg.lyrics.on_wallpaper; self.cfg.save(); }
+            430 => crate::autostart::set_enabled(!crate::autostart::is_enabled()),
+            440 => self.reload(),
+            441 => open(&config::path(), Some("notepad.exe")),
+            442 => open(&config::exe_dir().join("wallmusic.log"), None),
+            499 => self.quit = true,
+            _ => {}
+        }
+    }
+
+    fn reload(&mut self) {
+        let mode = self.cfg.general.wallpaper_mode.clone();
+        self.cfg = Config::load();
+        self.card.apply_text(&self.cfg);
+        self.card.set_on_top(self.cfg.card.always_on_top);
+        self.card.restore_position(&self.cfg);
+        if self.cfg.general.wallpaper_mode != mode {
+            crate::info!("Recréation du fond animé (mode changé)");
+            self.destroy_screens();
+            self.rebuild_at = Some(Instant::now() + Duration::from_millis(500));
+        }
+        self.begin_change(Change::Effect(self.effect()));
+        crate::info!("Configuration rechargée");
+    }
+
+    fn watchdog(&mut self) {
+        self.card.sync_volume();
+        if self.waiting_desktop > 0 {
+            if desktop::desktop_ready() {
+                self.waiting_desktop += 1;
+                if self.waiting_desktop >= 3 { // give Explorer ~4 s to finish starting
+                    self.waiting_desktop = 0;
+                    crate::info!("Bureau de retour, recréation du fond animé");
+                    self.create_screens();
+                }
+            }
+            return;
+        }
+        let lost = self.screens.iter().any(|s| !desktop::alive(&s.place) || match s.place.host {
+            Some(desktop::Host::Raised(p, _)) => unsafe { !IsWindow(p).as_bool() },
+            Some(desktop::Host::Classic(w)) => unsafe { !IsWindow(w).as_bool() },
+            None => false,
+        });
+        if lost {
+            crate::warn!("L'Explorateur Windows a redémarré");
+            self.destroy_screens();
+            self.waiting_desktop = 1;
+            return;
+        }
+        for s in &self.screens {
+            if desktop::keep_embedded(&s.place) { crate::info!("Fond animé remis derrière les icônes"); }
+            if s.place.host.is_none() { desktop::push_to_bottom(s.place.render); }
+        }
+        if desktop::monitors() != self.monitors { self.events(EV_DISPLAY); }
+    }
+
+    fn events(&mut self, ev: u32) {
+        if ev & EV_QUIT != 0 { self.quit = true; }
+        if ev & EV_TASKBAR != 0 {
+            add_tray(self.tray, make_icon());
+            if self.embedded() || self.waiting_desktop > 0 {
+                // Explorer restarted: wait for the desktop before rebuilding.
+                self.destroy_screens();
+                self.waiting_desktop = 1;
+            }
+        }
+        if ev & EV_DISPLAY != 0 && self.waiting_desktop == 0 {
+            crate::info!("Recréation du fond animé (écrans modifiés)");
+            self.destroy_screens();
+            self.rebuild_at = Some(Instant::now() + Duration::from_millis(800));
+        }
+        if ev & EV_MENU != 0 { self.menu(); }
+    }
+
+    /// One iteration of the main loop. Returns how long to wait.
+    fn step(&mut self) -> Duration {
+        let ev = EVENTS.with(|c| c.replace(0));
+        if ev != 0 { self.events(ev); }
+        let now = Instant::now();
+        if self.rebuild_at.map_or(false, |t| now >= t) { self.rebuild_at = None; self.create_screens(); }
+        let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
+        self.last = now;
+
+        let a = *self.audio_rx.lock().unwrap();
+        self.astate.tick(&a, dt);
+
+        // media
+        let snap = self.media.lock().unwrap().clone();
+        if snap.playing { self.last_playing = now; }
+        if snap.track_id != self.track_seen {
+            self.track_seen = snap.track_id;
+            self.card.title = if snap.title.is_empty() { "En attente".into() } else { snap.title.clone() };
+            self.card.artist = snap.artist.clone();
+            self.lyr = (snap.track_id, Vec::new());
+            if self.cfg.lyrics.enabled && !snap.title.is_empty() {
+                self.lyr_due = Some((now + Duration::from_millis(1200), snap.track_id)); // let the duration arrive
+            }
+            self.begin_change(Change::Track(snap.cover.clone()));
+        }
+        if let Some((t, id)) = self.lyr_due {
+            if now >= t {
+                self.lyr_due = None;
+                if id == self.track_seen { lyrics::fetch(self.lyr_slot.clone(), id, snap.title.clone(), snap.artist.clone(), snap.dur); }
+            }
+        }
+        if let Some((id, lines)) = self.lyr_slot.lock().unwrap().take() {
+            if id == self.track_seen { self.lyr = (id, lines); }
+        }
+        let pos = snap.position();
+        let cur: Option<(String, String, f64)> = if self.cfg.lyrics.enabled {
+            lyrics::current(&self.lyr.1, pos).map(|(a, b, t)| (a.to_string(), b.to_string(), t))
+        } else { None };
+
+        // card (~30 Hz)
+        if now >= self.next_card {
+            self.next_card = now + Duration::from_millis(33);
+            self.card.playing = snap.playing;
+            self.card.dur = snap.dur;
+            if self.card.progress.is_none() || !self.card.under_mouse() || snap.playing { self.card.progress = snap.progress(); }
+            self.card.lyric = cur.as_ref().map(|c| if c.0.is_empty() { "♪".to_string() } else { c.0.clone() }).unwrap_or_default();
+            let mins = self.cfg.card.auto_hide_minutes;
+            let wanted = self.cfg.card.visible && !(mins > 0.0 && now.duration_since(self.last_playing).as_secs_f32() > mins * 60.0);
+            self.card.tick(wanted);
+        }
+
+        if now >= self.next_watch {
+            self.next_watch = now + Duration::from_secs(2);
+            self.watchdog();
+        }
+
+        // wallpaper frame
+        if now >= self.next_frame {
+            let fps = self.cfg.general.fps.clamp(5, 144) as f32;
+            let own: Vec<HWND> = std::iter::once(self.card.hwnd).collect();
+            let idle = !snap.playing && !self.astate.active();
+            let k = 1.0 - (-dt / 0.6).exp();
+            self.pal.lerp(&self.pal_target, k);
+            let key = self.effect();
+            let wall_lyric = if self.cfg.lyrics.on_wallpaper { cur.as_ref().filter(|c| !c.0.is_empty() || !c.1.is_empty()).map(|c| (c.0.as_str(), c.1.as_str(), c.2)) } else { None };
+            let font = (self.cfg.text.font_family_lyrics.clone(), self.cfg.text.wallpaper_lyrics_size);
+            let mut drawn = false;
+            let fdt = 1.0 / fps;
+            for s in &mut self.screens {
+                if desktop::foreground_covers(&s.rect, &own) { continue; } // hidden: don't draw at all
+                let aspect = s.surf.w as f32 / s.surf.h as f32;
+                s.fx.update(&key, fdt.max(dt), &self.astate, aspect);
+                if s.surf.trans > 0.0 { s.surf.trans = (s.surf.trans - fdt.max(dt) / 0.8).max(0.0); }
+                self.gpu.render(&mut s.surf, &s.fx, &self.astate, self.cfg.general.intensity, &self.pal, wall_lyric, (&font.0, font.1));
+                drawn = true;
+                self.frames += 1;
+            }
+            if self.pending.is_some() { self.apply_change(); }
+            let rate = if !drawn { 4.0 } else if idle { fps.min(20.0) } else { fps };
+            self.next_frame += Duration::from_secs_f32(1.0 / rate);
+            if self.next_frame < now { self.next_frame = now + Duration::from_secs_f32(0.5 / rate); }
+        }
+
+        let next = self.next_frame.min(self.next_card).min(self.next_watch);
+        next.saturating_duration_since(Instant::now())
+    }
+
+    fn shutdown(&mut self) {
+        crate::info!("Arrêt... ({:.1} images/s en moyenne)", self.frames as f32 / self.started.elapsed().as_secs_f32());
+        self.stop.store(true, Ordering::Relaxed);
+        let embedded = self.embedded();
+        self.destroy_screens();
+        unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(self.tray)); }
+        if embedded { desktop::refresh_wallpaper(); }
+    }
+}
+
+pub fn run() {
+    unsafe {
+        // Only one WallMusic at a time (same name as the Python version). Checked before opening the log.
+        // Test options: --multi (ignore a running instance), --quit-after N (seconds).
+        let args: Vec<String> = std::env::args().collect();
+        let multi = args.iter().any(|a| a == "--multi");
+        let quit_after = args.iter().position(|a| a == "--quit-after").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u64>().ok());
+        let _mutex = CreateMutexW(None, false, w!("WallMusic_single_instance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS && !multi { return; }
+        crate::log::init(&config::exe_dir().join("wallmusic.log"));
+        crate::info!("WallMusic {} démarré", env!("CARGO_PKG_VERSION"));
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+
+        let cfg = Config::load();
+        desktop::register_classes();
+        let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let wc = WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: inst, lpszClassName: w!("WallMusicTray"), ..Default::default() };
+        RegisterClassW(&wc);
+        // A hidden top-level window (not message-only) so it receives TaskbarCreated and WM_DISPLAYCHANGE broadcasts.
+        let tray = CreateWindowExW(WS_EX_TOOLWINDOW, w!("WallMusicTray"), w!("WallMusic"), WS_POPUP, 0, 0, 0, 0, None, None, inst, None).unwrap();
+        TASKBAR_CREATED.with(|c| c.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
+        add_tray(tray, make_icon());
+
+        let gpu = match Gpu::new() {
+            Ok(g) => g,
+            Err(e) => {
+                crate::warn!("Direct3D indisponible : {e}");
+                MessageBoxW(None, &HSTRING::from(format!("WallMusic : Direct3D 11 indisponible ({e})")), w!("WallMusic"), MB_ICONERROR);
+                return;
+            }
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let audio_rx = audio::start(stop.clone());
+        let (tx, rx) = media::sender_pair();
+        let media = media::start(stop.clone(), rx);
+        let card = Card::new(&cfg).expect("card");
+
+        let now = Instant::now();
+        let mut app = App {
+            cfg, gpu, screens: Vec::new(), card, audio_rx, astate: AudioState::default(), media, cmd: tx,
+            lyr_slot: Arc::new(Mutex::new(None)), lyr: (0, Vec::new()), lyr_due: None,
+            pal: Palette::default(), pal_target: Palette::default(), track_seen: 0, last_playing: now, pending: None,
+            tray, waiting_desktop: 0, rebuild_at: None, last: now, next_frame: now, next_card: now,
+            next_watch: now + Duration::from_secs(2), stop, quit: false, monitors: Vec::new(), frames: 0, started: now,
+        };
+        let eff = app.effect();
+        app.gpu.set_effect(&eff);
+        app.create_screens();
+        APP.with(|a| *a.borrow_mut() = Some(app));
+
+        // High-resolution waitable timer: steady 60 fps without raising the system timer resolution.
+        let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x1F0003)
+            .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, 0x1F0003)).unwrap();
+        let mut msg = MSG::default();
+        'main: loop {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT { break 'main; }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let (wait, quit) = APP.with(|a| {
+                let mut g = a.borrow_mut();
+                let app = g.as_mut().unwrap();
+                let w = app.step();
+                (w, app.quit)
+            });
+            if quit || quit_after.map_or(false, |s| now.elapsed().as_secs() >= s) { break; }
+            if wait > Duration::from_micros(200) {
+                let due = -((wait.as_nanos() / 100) as i64);
+                let _ = SetWaitableTimer(timer, &due, 0, None, None, false);
+                MsgWaitForMultipleObjects(Some(&[timer]), false, INFINITE, QS_ALLINPUT);
+            }
+        }
+        APP.with(|a| {
+            if let Some(mut app) = a.borrow_mut().take() { app.shutdown(); }
+        });
+        let _ = CloseHandle(timer);
+        let _ = DestroyWindow(tray);
+    }
+}

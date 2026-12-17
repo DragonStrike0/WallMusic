@@ -7,3 +7,5 @@ build/
 dist/
 *.spec
 wallmusic.log
+wallmusic-rs/target/
+wallmusic-rs/dist/
