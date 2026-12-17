@@ -3,3 +3,7 @@
 __pycache__/
 *.pyc
 main.original.py
+build/
+dist/
+*.spec
+wallmusic.log
