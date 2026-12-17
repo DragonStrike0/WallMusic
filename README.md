@@ -57,6 +57,8 @@ Tout se règle depuis l'icône de la zone de notification :
 
 Les paroles viennent de [LRCLIB](https://lrclib.net), un service gratuit et sans clé. Seuls le titre, l'artiste et la durée du morceau y sont envoyés. Pour couper la fonction, décochez « Paroles » dans le menu.
 
+Sur le fond d'écran, l'affichage s'inspire de Spotify : plusieurs lignes en gras, la ligne chantée en blanc et un peu plus grande, les autres atténuées, avec un défilement doux d'une ligne à l'autre. Tant que des paroles sont affichées, l'image passe en pleine résolution pour que le texte reste net (environ 30 Mo de plus), puis revient à la résolution réduite.
+
 ## Structure
 
 ```
@@ -76,4 +78,8 @@ src/
   config.rs      config.json
 ```
 
-Options de test : `--multi` lance le programme même si une autre instance tourne, et `--quit-after N` le ferme au bout de N secondes.
+Options de test :
+
+- `--multi` lance le programme même si une autre instance tourne ;
+- `--quit-after N` le ferme au bout de N secondes ;
+- `--demo-lyrics` affiche le fond au premier plan avec de fausses paroles, pour juger le rendu.

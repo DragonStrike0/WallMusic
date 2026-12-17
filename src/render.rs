@@ -1,7 +1,8 @@
 //! Direct3D 11 renderer: full-screen pixel shaders, one small swap chain per screen, lyrics with Direct2D.
 use crate::audio::{AudioState, N_BANDS};
 use crate::image::{self, Palette};
-use windows::core::{s, Interface, HSTRING, PCSTR};
+use crate::lyrics_view::LyricsView;
+use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -78,6 +79,7 @@ pub struct Gpu {
     factory: IDXGIFactory2,
     vs: ID3D11VertexShader,
     blend_ps: ID3D11PixelShader,
+    blit_ps: ID3D11PixelShader,
     ps: Option<(String, ID3D11PixelShader)>,
     cb: ID3D11Buffer,
     sampler: ID3D11SamplerState,
@@ -85,23 +87,49 @@ pub struct Gpu {
     cover: Option<ID3D11ShaderResourceView>,
     cover_blur: Option<ID3D11ShaderResourceView>,
     d2d: ID2D1DeviceContext,
-    dwrite: IDWriteFactory,
-    fmt_cache: Option<(String, f32, IDWriteTextFormat, IDWriteTextFormat)>,
+    pub dwrite: IDWriteFactory,
+}
+
+/// Back buffer and the views on it.
+struct Back {
+    tex: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    target: ID2D1Bitmap1,
+}
+
+/// Effect rendered at reduced resolution, upscaled into a full-resolution back buffer (only while lyrics are shown).
+struct Scene {
+    tex: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    srv: ID3D11ShaderResourceView,
 }
 
 pub struct Surface {
-    #[allow(dead_code)]
-    pub hwnd: HWND,
     swap: IDXGISwapChain1,
-    rtv: ID3D11RenderTargetView,
-    back: ID3D11Texture2D,
-    target: ID2D1Bitmap1,
+    back: Option<Back>,
+    scene: Option<Scene>,
+    /// Effect resolution
     pub w: u32,
     pub h: u32,
-    pub scale: f32,
+    /// Screen resolution
+    sw: u32,
+    sh: u32,
+    /// Back buffer at screen resolution (crisp text)
+    full: bool,
     snap: Option<ID3D11ShaderResourceView>,
     pub want_snapshot: bool,
     pub trans: f32,
+    pub lyrics: LyricsView,
+}
+
+/// Lyrics to show this frame.
+pub struct LyricsFrame<'a> {
+    pub id: u64,
+    pub lines: &'a [(f64, String)],
+    /// Index of the current line, -1 before the first one.
+    pub cur: isize,
+    pub family: &'a str,
+    pub size: f32,
 }
 
 /// Per-screen simulation state (CPU side).
@@ -131,11 +159,13 @@ impl Gpu {
             let _ = dxgi.cast::<IDXGIDevice1>().map(|d| d.SetMaximumFrameLatency(1));
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
 
-            let code = compile(&[("vs_main", "vs_4_0"), ("ps_blend", "ps_4_0")])?;
+            let code = compile(&[("vs_main", "vs_4_0"), ("ps_blend", "ps_4_0"), ("ps_blit", "ps_4_0")])?;
             let mut vs = None;
             device.CreateVertexShader(&code[0], None, Some(&mut vs))?;
             let mut blend_ps = None;
             device.CreatePixelShader(&code[1], None, Some(&mut blend_ps))?;
+            let mut blit_ps = None;
+            device.CreatePixelShader(&code[2], None, Some(&mut blit_ps))?;
 
             let mut cb = None;
             device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: std::mem::size_of::<Globals>() as u32, Usage: D3D11_USAGE_DEFAULT,
@@ -153,10 +183,12 @@ impl Gpu {
 
             let d2f: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = d2f.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-            Ok(Gpu { device, ctx, factory, vs: vs.unwrap(), blend_ps: blend_ps.unwrap(), ps: None, cb: cb.unwrap(),
-                     sampler: sampler.unwrap(), alpha_blend: alpha_blend.unwrap(), cover: None, cover_blur: None, d2d, dwrite, fmt_cache: None })
+            Ok(Gpu { device, ctx, factory, vs: vs.unwrap(), blend_ps: blend_ps.unwrap(), blit_ps: blit_ps.unwrap(), ps: None,
+                     cb: cb.unwrap(), sampler: sampler.unwrap(), alpha_blend: alpha_blend.unwrap(), cover: None, cover_blur: None,
+                     d2d, dwrite })
         }
     }
 
@@ -214,38 +246,78 @@ impl Gpu {
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE, ..Default::default() };
             let swap = self.factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)?;
             let _ = self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
-            let back: ID3D11Texture2D = swap.GetBuffer(0)?;
+            let mut s = Surface { swap, back: None, scene: None, w: bw, h: bh, sw: w, sh: h, full: false, snap: None,
+                                  want_snapshot: false, trans: 0.0, lyrics: LyricsView::default() };
+            self.make_back(&mut s)?;
+            Ok(s)
+        }
+    }
+
+    fn make_back(&self, s: &mut Surface) -> windows::core::Result<()> {
+        unsafe {
+            let tex: ID3D11Texture2D = s.swap.GetBuffer(0)?;
             let mut rtv = None;
-            self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
-            let surface: IDXGISurface = back.cast()?;
+            self.device.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
+            let surface: IDXGISurface = tex.cast()?;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
                 dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, ..Default::default() };
             let target = self.d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
-            Ok(Surface { hwnd, swap, rtv: rtv.unwrap(), back, target, w: bw, h: bh, scale, snap: None, want_snapshot: false, trans: 0.0 })
+            s.back = Some(Back { tex, rtv: rtv.unwrap(), target });
+            Ok(())
         }
     }
 
-    fn text_formats(&mut self, family: &str, size: f32) -> (IDWriteTextFormat, IDWriteTextFormat) {
-        if let Some((f, s, a, b)) = &self.fmt_cache {
-            if f == family && *s == size { return (a.clone(), b.clone()); }
+    /// Switches the back buffer between the effect resolution and the screen resolution.
+    fn set_full(&self, s: &mut Surface, full: bool) {
+        if s.full == full { return; }
+        let (bw, bh) = if full { (s.sw, s.sh) } else { (s.w, s.h) };
+        unsafe {
+            s.back = None;
+            self.ctx.ClearState();
+            self.ctx.Flush();
+            if s.swap.ResizeBuffers(1, bw, bh, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)).is_err() || self.make_back(s).is_err() {
+                crate::warn!("Changement de résolution du fond impossible");
+                let _ = s.swap.ResizeBuffers(1, s.w, s.h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0));
+                let _ = self.make_back(s);
+                s.full = false;
+                s.scene = None;
+                return;
+            }
         }
-        let mk = |sz: f32| unsafe {
-            let f = self.dwrite.CreateTextFormat(&HSTRING::from(family), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
-                                                 DWRITE_FONT_STRETCH_NORMAL, sz, &HSTRING::from("fr-fr")).unwrap();
-            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            f
-        };
-        let (a, b) = (mk(size), mk((size * 0.55).max(10.0)));
-        self.fmt_cache = Some((family.to_string(), size, a.clone(), b.clone()));
-        (a, b)
+        s.full = full;
+        // The scene texture is only needed when the back buffer is bigger than the effect.
+        s.scene = if full && (bw != s.w || bh != s.h) { self.make_scene(s.w, s.h) } else { None };
+    }
+
+    fn make_scene(&self, w: u32, h: u32) -> Option<Scene> {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, ..Default::default() };
+            let mut tex = None;
+            self.device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+            let tex = tex.unwrap();
+            let (mut rtv, mut srv) = (None, None);
+            self.device.CreateRenderTargetView(&tex, None, Some(&mut rtv)).ok()?;
+            self.device.CreateShaderResourceView(&tex, None, Some(&mut srv)).ok()?;
+            Some(Scene { tex, rtv: rtv?, srv: srv? })
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn render(&mut self, s: &mut Surface, st: &EffectState, audio: &AudioState, intensity: f32, pal: &Palette,
-                  lyric: Option<(&str, &str, f64)>, lyric_font: (&str, f32)) {
+                  lyrics: Option<LyricsFrame>, dt: f32) {
         let Some((_, ps)) = self.ps.clone() else { return };
+        // Full-resolution back buffer while lyrics are on screen (crisp text), effect resolution otherwise.
+        let want_full = lyrics.as_ref().map_or(false, |l| !l.lines.is_empty()) || s.lyrics.visible();
+        self.set_full(s, want_full);
+        let Some(back) = s.back.as_ref() else { return };
+        let (scene_rtv, scene_tex) = match &s.scene {
+            Some(sc) => (sc.rtv.clone(), sc.tex.clone()),
+            None => (back.rtv.clone(), back.tex.clone()),
+        };
+
         let k = intensity;
         let mut g = Globals {
             res: [s.w as f32, s.h as f32], time: st.time, trans: s.trans,
@@ -258,9 +330,9 @@ impl Gpu {
         for i in 0..N_BANDS { g.spec[i][0] = (audio.spectrum[i] * k).min(1.0); }
         for (i, b) in st.blobs.iter().enumerate().take(6) { g.blobs[i] = [b[0], b[1], b[2], 0.0]; }
         unsafe {
-            let c = self.ctx.clone(); let c = &c;
+            let c = self.ctx.clone();
             c.UpdateSubresource(&self.cb, 0, None, &g as *const _ as _, 0, 0);
-            c.OMSetRenderTargets(Some(&[Some(s.rtv.clone())]), None);
+            c.OMSetRenderTargets(Some(&[Some(scene_rtv.clone())]), None);
             c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: s.w as f32, Height: s.h as f32, MaxDepth: 1.0, ..Default::default() }]));
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.VSSetShader(&self.vs, None);
@@ -271,36 +343,54 @@ impl Gpu {
             c.OMSetBlendState(None, None, 0xffffffff);
             c.Draw(3, 0);
 
-            if let Some((line, next, into)) = lyric { self.draw_lyrics(s, line, next, into, lyric_font, g.pulse); }
-
             // Crossfade from the last frame of the previous track / effect
             if s.trans > 0.0 {
                 if let Some(snap) = &s.snap {
-                    c.OMSetRenderTargets(Some(&[Some(s.rtv.clone())]), None);
                     c.PSSetShader(&self.blend_ps, None);
                     c.PSSetShaderResources(0, Some(&[None, None, Some(snap.clone())]));
                     c.OMSetBlendState(&self.alpha_blend, None, 0xffffffff);
                     c.Draw(3, 0);
                     c.OMSetBlendState(None, None, 0xffffffff);
-                    c.PSSetShaderResources(0, Some(&[None, None, None]));
                 }
             } else {
                 s.snap = None; // free the snapshot as soon as the transition is over
             }
-
+            c.PSSetShaderResources(0, Some(&[None, None, None]));
             if s.want_snapshot {
                 s.want_snapshot = false;
-                s.snap = self.snapshot(s);
+                s.snap = self.snapshot(&scene_tex);
                 s.trans = 1.0;
+            }
+
+            // Upscale the effect into the full-resolution back buffer
+            if let Some(sc) = &s.scene {
+                g.res = [s.sw as f32, s.sh as f32];
+                c.UpdateSubresource(&self.cb, 0, None, &g as *const _ as _, 0, 0);
+                c.OMSetRenderTargets(Some(&[Some(back.rtv.clone())]), None);
+                c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: s.sw as f32, Height: s.sh as f32, MaxDepth: 1.0, ..Default::default() }]));
+                c.PSSetShader(&self.blit_ps, None);
+                c.PSSetShaderResources(0, Some(&[Some(sc.srv.clone())]));
+                c.Draw(3, 0);
+                c.PSSetShaderResources(0, Some(&[None]));
+            }
+
+            if s.full {
+                let (bw, bh) = (s.sw as f32, s.sh as f32);
+                let target = back.target.clone();
+                self.d2d.SetTarget(&target);
+                self.d2d.BeginDraw();
+                s.lyrics.draw(&self.d2d, &self.dwrite, lyrics.as_ref(), bw, bh, dt);
+                let _ = self.d2d.EndDraw(None, None);
+                self.d2d.SetTarget(None);
             }
             let _ = s.swap.Present(0, DXGI_PRESENT(0));
         }
     }
 
-    fn snapshot(&self, s: &Surface) -> Option<ID3D11ShaderResourceView> {
+    fn snapshot(&self, src: &ID3D11Texture2D) -> Option<ID3D11ShaderResourceView> {
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
-            s.back.GetDesc(&mut desc);
+            src.GetDesc(&mut desc);
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.CPUAccessFlags = 0;
@@ -308,42 +398,10 @@ impl Gpu {
             let mut tex = None;
             self.device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
             let tex = tex.unwrap();
-            self.ctx.CopyResource(&tex, &s.back);
+            self.ctx.CopyResource(&tex, src);
             let mut srv = None;
             self.device.CreateShaderResourceView(&tex, None, Some(&mut srv)).ok()?;
             srv
-        }
-    }
-
-    fn draw_lyrics(&mut self, s: &Surface, line: &str, next: &str, into: f64, font: (&str, f32), pulse: f32) {
-        let size = font.1 * s.scale * (s.h as f32 / s.scale / 1800.0).max(0.5) * 1.6;
-        let (f1, f2) = self.text_formats(font.0, size.max(8.0));
-        unsafe {
-            let dc = self.d2d.clone(); let dc = &dc;
-            dc.SetTarget(&s.target);
-            dc.BeginDraw();
-            let (w, h) = (s.w as f32, s.h as f32);
-            let y = h * 0.84;
-            let appear = (into as f32 / 0.35).clamp(0.0, 1.0);
-            let draw = |text: &str, fmt: &IDWriteTextFormat, y: f32, alpha: f32| {
-                if text.is_empty() { return; }
-                let t: Vec<u16> = text.encode_utf16().collect();
-                let fs = fmt.GetFontSize();
-                let shadow = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.35 * alpha }, None).unwrap();
-                let white = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha }, None).unwrap();
-                let o = (fs / 14.0).max(1.0);
-                for (dx, dy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o), (o, o)] {
-                    let r = D2D_RECT_F { left: w * 0.1 + dx, top: y - fs + dy, right: w * 0.9 + dx, bottom: y + fs + dy };
-                    dc.DrawText(&t, fmt, &r, &shadow, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-                }
-                let r = D2D_RECT_F { left: w * 0.1, top: y - fs, right: w * 0.9, bottom: y + fs };
-                dc.DrawText(&t, fmt, &r, &white, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            };
-            let _ = pulse;
-            draw(line, &f1, y - (1.0 - appear) * 12.0 * s.scale, appear);
-            draw(next, &f2, y + f1.GetFontSize() * 1.15, 0.43);
-            let _ = dc.EndDraw(None, None);
-            dc.SetTarget(None);
         }
     }
 }

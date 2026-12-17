@@ -10,6 +10,7 @@ mod fft;
 mod image;
 mod log;
 mod lyrics;
+mod lyrics_view;
 mod media;
 mod render;
 

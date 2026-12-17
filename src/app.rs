@@ -6,7 +6,7 @@ use crate::desktop::{self, Placement};
 use crate::image::{self, Palette};
 use crate::lyrics;
 use crate::media::{self, Cmd};
-use crate::render::{EffectState, Gpu, Surface, EFFECTS};
+use crate::render::{EffectState, Gpu, LyricsFrame, Surface, EFFECTS};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -424,7 +424,17 @@ impl App {
         if let Some((id, lines)) = self.lyr_slot.lock().unwrap().take() {
             if id == self.track_seen { self.lyr = (id, lines); }
         }
-        let pos = snap.position();
+        let mut pos = snap.position();
+        if desktop::DEMO.load(Ordering::Relaxed) {
+            // Test lyrics: a new line every 2.2 s.
+            const DEMO: [&str; 8] = ["Les lumières de la ville s'allument doucement", "Et la musique remplit la nuit",
+                "On danse encore sous les néons", "", "Chaque battement nous rapproche un peu plus",
+                "Laisse le rythme te porter jusqu'au matin, sans jamais t'arrêter", "Encore une fois", "Jusqu'au lever du jour"];
+            if self.lyr.1.len() != DEMO.len() {
+                self.lyr = (self.track_seen, DEMO.iter().enumerate().map(|(i, t)| (1.5 + 2.2 * i as f64, t.to_string())).collect());
+            }
+            pos = self.started.elapsed().as_secs_f64();
+        }
         let cur: Option<(String, String, f64)> = if self.cfg.lyrics.enabled {
             lyrics::current(&self.lyr.1, pos).map(|(a, b, t)| (a.to_string(), b.to_string(), t))
         } else { None };
@@ -454,8 +464,8 @@ impl App {
             let k = 1.0 - (-dt / 0.6).exp();
             self.pal.lerp(&self.pal_target, k);
             let key = self.effect();
-            let wall_lyric = if self.cfg.lyrics.on_wallpaper { cur.as_ref().filter(|c| !c.0.is_empty() || !c.1.is_empty()).map(|c| (c.0.as_str(), c.1.as_str(), c.2)) } else { None };
-            let font = (self.cfg.text.font_family_lyrics.clone(), self.cfg.text.wallpaper_lyrics_size);
+            let show = self.cfg.lyrics.enabled && self.cfg.lyrics.on_wallpaper && self.lyr.0 == self.track_seen;
+            let cur_idx = lyrics::index(&self.lyr.1, pos);
             let mut drawn = false;
             let fdt = 1.0 / fps;
             for s in &mut self.screens {
@@ -463,7 +473,9 @@ impl App {
                 let aspect = s.surf.w as f32 / s.surf.h as f32;
                 s.fx.update(&key, fdt.max(dt), &self.astate, aspect);
                 if s.surf.trans > 0.0 { s.surf.trans = (s.surf.trans - fdt.max(dt) / 0.8).max(0.0); }
-                self.gpu.render(&mut s.surf, &s.fx, &self.astate, self.cfg.general.intensity, &self.pal, wall_lyric, (&font.0, font.1));
+                let frame = show.then(|| LyricsFrame { id: self.lyr.0, lines: &self.lyr.1, cur: cur_idx,
+                    family: &self.cfg.text.font_family_lyrics, size: self.cfg.text.wallpaper_lyrics_size });
+                self.gpu.render(&mut s.surf, &s.fx, &self.astate, self.cfg.general.intensity, &self.pal, frame, fdt.max(dt));
                 drawn = true;
                 self.frames += 1;
             }
@@ -500,7 +512,13 @@ pub fn run() {
         crate::info!("WallMusic {} démarré", env!("CARGO_PKG_VERSION"));
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
 
-        let cfg = Config::load();
+        let mut cfg = Config::load();
+        if args.iter().any(|a| a == "--demo-lyrics") {
+            desktop::DEMO.store(true, Ordering::Relaxed);
+            cfg.general.wallpaper_mode = "window".into();
+            cfg.lyrics.enabled = true;
+            cfg.lyrics.on_wallpaper = true;
+        }
         desktop::register_classes();
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let wc = WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: inst, lpszClassName: w!("WallMusicTray"), ..Default::default() };

@@ -169,3 +169,9 @@ pub fn current(lines: &Lines, pos: f64) -> Option<(&str, &str, f64)> {
     let nxt = lines.get(i).map(|l| l.1.as_str()).unwrap_or("");
     Some((&lines[i - 1].1, nxt, pos - lines[i - 1].0))
 }
+
+/// Index of the line being sung, -1 before the first one. Lines switch slightly early so the scroll
+/// animation lands on time.
+pub fn index(lines: &Lines, pos: f64) -> isize {
+    lines.partition_point(|(t, _)| *t <= pos + 0.2) as isize - 1
+}

@@ -54,6 +54,10 @@ pub struct Card {
     pub title: String,
     pub artist: String,
     pub lyric: String,
+    /// Previous lyric line and crossfade progress (0 -> 1) towards `lyric`
+    lyric_old: String,
+    lyric_shown: String,
+    lyric_t: f32,
     pub playing: bool,
     pub progress: Option<f32>,
     pub dur: f64,
@@ -143,7 +147,7 @@ impl Card {
                 bg: [30.0 / 255.0, 30.0 / 255.0, 40.0 / 255.0], target_bg: [30.0 / 255.0, 30.0 / 255.0, 40.0 / 255.0],
                 opacity: if cfg.card.visible { 1.0 } else { 0.0 }, shown: false, hover: Hit::None, press: Hit::None,
                 drag_from: None, dragged: false, painted: None, title: "En attente".into(), artist: String::new(),
-                lyric: String::new(), playing: false, progress: None, dur: 0.0, on_top: cfg.card.always_on_top, dirty: true,
+                lyric: String::new(), lyric_old: String::new(), lyric_shown: String::new(), lyric_t: 1.0, playing: false, progress: None, dur: 0.0, on_top: cfg.card.always_on_top, dirty: true,
             };
             c.apply_text(cfg);
             c.sync_volume();
@@ -224,7 +228,7 @@ impl Card {
         // title, artist, lyric heights, controls top, block top (vertically centred like the Qt layout)
         let f = self.fmt.as_ref().unwrap();
         let (th, ah) = unsafe { (f[0].GetFontSize() * 1.35, f[1].GetFontSize() * 1.35) };
-        let lh = if self.lyric.is_empty() { 0.0 } else { unsafe { f[2].GetFontSize() * 1.35 } };
+        let lh = if self.lyric_shown.is_empty() && self.lyric_old.is_empty() { 0.0 } else { unsafe { f[2].GetFontSize() * 1.35 } };
         let spacing = 6.0;
         let total = th + spacing + ah + if lh > 0.0 { spacing + lh } else { 0.0 } + 8.0 + spacing + BTN;
         let top = 20.0 + ((H as f32 - 20.0 - 26.0) - total).max(0.0) / 2.0;
@@ -341,6 +345,12 @@ impl Card {
     // ---- per tick ----
     /// `wanted`: should the card be visible (setting + auto-hide). Called ~30 times per second.
     pub fn tick(&mut self, wanted: bool) {
+        if self.lyric != self.lyric_shown {
+            self.lyric_old = std::mem::replace(&mut self.lyric_shown, self.lyric.clone());
+            self.lyric_t = 0.0;
+        }
+        if self.lyric_t < 1.0 { self.lyric_t = (self.lyric_t + 0.033 / 0.3).min(1.0); }
+        if self.lyric_t >= 1.0 { self.lyric_old.clear(); }
         for i in 0..3 { self.bg[i] = self.bg[i] * 0.9 + self.target_bg[i] * 0.1; }
         let hovering = self.hover != Hit::None || self.drag_from.is_some();
         let target = if wanted || hovering { 1.0 } else { 0.0 };
@@ -355,7 +365,7 @@ impl Card {
             self.hover as u8,
             self.progress.map_or(-1, |p| (p * (W as f32 - 2.0 * BAR_MARGIN)) as i32),
             (self.vol * 160.0) as i32,
-            self.lyric.clone(), self.playing, self.title.clone(), self.artist.clone(), self.press as u8,
+            format!("{}{}", self.lyric_shown, (self.lyric_t * 12.0) as u32), self.playing, self.title.clone(), self.artist.clone(), self.press as u8,
         );
         if self.opacity <= 0.0 {
             if self.shown { unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); } self.shown = false; }
@@ -405,7 +415,13 @@ impl Card {
             };
             text(&self.title, &f[0], top, th, 1.0);
             text(&self.artist, &f[1], top + th + 6.0, ah, 180.0 / 255.0);
-            if lh > 0.0 { text(&self.lyric, &f[2], top + th + 6.0 + ah + 6.0, lh, 210.0 / 255.0); }
+            if lh > 0.0 {
+                // Crossfade: the old line slides up and fades out while the new one rises in.
+                let y = top + th + 6.0 + ah + 6.0;
+                let t = self.lyric_t * self.lyric_t * (3.0 - 2.0 * self.lyric_t);
+                if t < 1.0 { text(&self.lyric_old, &f[2], y - 8.0 * t, lh, 210.0 / 255.0 * (1.0 - t)); }
+                text(&self.lyric_shown, &f[2], y + 8.0 * (1.0 - t), lh, 210.0 / 255.0 * t);
+            }
 
             // buttons
             let fac: ID2D1Factory = rt.GetFactory().unwrap();

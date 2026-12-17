@@ -8,6 +8,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const RENDER_CLASS: PCWSTR = w!("WallMusicRender");
 const HOLDER_CLASS: PCWSTR = w!("WallMusicHolder");
+/// Test mode (--demo-lyrics): the wallpaper is shown as a topmost window, over everything.
+pub static DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn demo() -> bool { DEMO.load(std::sync::atomic::Ordering::Relaxed) }
+
 const NOZ: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0);
 
 unsafe extern "system" fn plain_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -135,7 +139,7 @@ pub fn create_wallpaper_window(rect: RECT, desktop_mode: bool) -> Option<Placeme
                 if desktop_mode { crate::warn!("Bureau introuvable, mode fenêtre"); }
                 let render = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, RENDER_CLASS, w!("WallMusic"), WS_POPUP | WS_VISIBLE,
                     rect.left, rect.top, w, h, None, None, inst, None).ok()?;
-                push_to_bottom(render);
+                if demo() { let _ = SetWindowPos(render, HWND_TOPMOST, 0, 0, 0, 0, NOZ); } else { push_to_bottom(render); }
                 Some(Placement { render, holder: HWND::default(), host: None })
             }
         }
@@ -169,6 +173,7 @@ pub fn destroy(p: &Placement) {
 }
 
 pub fn push_to_bottom(h: HWND) {
+    if demo() { return; }
     unsafe { let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, NOZ); }
 }
 
@@ -191,6 +196,7 @@ pub fn primary_work_area() -> RECT {
 
 /// The foreground window is maximised or full screen on this monitor (wallpaper hidden).
 pub fn foreground_covers(m: &RECT, own: &[HWND]) -> bool {
+    if demo() { return false; }
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() || own.contains(&fg) { return false; }

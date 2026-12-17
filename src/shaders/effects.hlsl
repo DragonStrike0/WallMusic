@@ -259,3 +259,9 @@ float4 ps_blend(float4 pos : SV_Position) : SV_Target
     float a = trans * trans * (3.0 - 2.0 * trans);
     return float4(tex_snap.Load(int3(pos.xy, 0)).rgb, a);
 }
+
+// ---------------------------------------------------------------- Upscale of the effect to screen resolution
+float4 ps_blit(float4 pos : SV_Position) : SV_Target
+{
+    return float4(tex_cover.Sample(smp, pos.xy / res).rgb, 1);
+}
