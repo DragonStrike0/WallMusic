@@ -40,16 +40,49 @@ def find_wallpaper_host():
     return (found[0], None) if found else None
 
 
+def _ensure_layered(hwnd):
+    ex = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+    if not ex & win32con.WS_EX_LAYERED:
+        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex | win32con.WS_EX_LAYERED)
+        win32gui.SetLayeredWindowAttributes(hwnd, 0, 255, win32con.LWA_ALPHA)
+        return True
+    return False
+
+
+def keep_embedded(hwnd, host):
+    """24H2+: our window must stay layered and sit between the icons (SHELLDLL_DefView) and the
+    wallpaper (WorkerW), otherwise Windows draws the normal wallpaper over it. Returns True if fixed."""
+    if not host or not host[1]:
+        return False
+    progman, defview = host
+    fixed = _ensure_layered(hwnd)
+    order = []
+    c = win32gui.GetWindow(progman, win32con.GW_CHILD)
+    while c:
+        order.append(c)
+        c = win32gui.GetWindow(c, win32con.GW_HWNDNEXT)
+    workers = [w for w in order if win32gui.GetClassName(w) == "WorkerW"]
+    if hwnd not in order:
+        return fixed
+    flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE
+    if defview in order and order.index(hwnd) < order.index(defview):
+        win32gui.SetWindowPos(hwnd, defview, 0, 0, 0, 0, flags)  # under the icons
+        fixed = True
+    for w in workers:  # the wallpaper goes below us
+        if order.index(w) < order.index(hwnd):
+            win32gui.SetWindowPos(w, hwnd, 0, 0, 0, 0, flags)
+            fixed = True
+    return fixed
+
+
 def embed_window(hwnd, rect, host=None):
-    """Puts hwnd behind the desktop icons at the screen rect. Returns the host hwnd or None."""
+    """Puts hwnd behind the desktop icons at the screen rect. Returns the host (parent, insert_after) or None."""
     host = host or find_wallpaper_host()
     if not host:
         return None
     parent, insert_after = host
     if insert_after:  # 24H2+: Progman composes its children, the window must be layered
-        ex = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
-        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex | win32con.WS_EX_LAYERED)
-        win32gui.SetLayeredWindowAttributes(hwnd, 0, 255, win32con.LWA_ALPHA)
+        _ensure_layered(hwnd)
     style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
     win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, (style & ~win32con.WS_POPUP) | win32con.WS_CHILD)
     win32gui.SetParent(hwnd, parent)
@@ -59,12 +92,13 @@ def embed_window(hwnd, rect, host=None):
     win32gui.SetWindowPos(hwnd, insert_after or 0, rect.x() - vx, rect.y() - vy, rect.width(), rect.height(),
                           win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW |
                           (0 if insert_after else win32con.SWP_NOZORDER))
+    keep_embedded(hwnd, host)
     log.info("Fond animé placé derrière les icônes du bureau (%s)", "24H2+" if insert_after else "classique")
-    return parent
+    return host
 
 
-def host_alive(host_hwnd):
-    return bool(host_hwnd) and bool(win32gui.IsWindow(host_hwnd))
+def host_alive(host):
+    return bool(host) and bool(win32gui.IsWindow(host[0]))
 
 
 def desktop_ready():

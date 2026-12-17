@@ -4,6 +4,7 @@ import time
 from PyQt5.QtCore import QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QWidget
+import logging
 
 from . import desktop
 from .audio import AUDIO, IdleAudio, ScaledAudio
@@ -12,6 +13,7 @@ from .effects import ParticleSystem, effect_class
 from .palette import default_palette
 
 TRANSITION_S = 1.2
+log = logging.getLogger("wallmusic")
 
 
 class BackgroundVisualizer(QWidget):
@@ -60,6 +62,9 @@ class BackgroundVisualizer(QWidget):
         self.show()
 
         if CONFIG["general"].get("wallpaper_mode", "desktop") == "desktop":
+            # Opacity < 1 makes Qt keep the window layered itself (it strips a style set behind its back);
+            # Windows 11 24H2 only draws layered windows inside the desktop.
+            self.setWindowOpacity(0.999)
             self.host = desktop.embed_window(int(self.winId()), self.screen_rect)
         if not self.host:
             desktop.push_to_bottom(int(self.winId()))
@@ -109,6 +114,8 @@ class BackgroundVisualizer(QWidget):
             return
         if not self.embedded:
             desktop.push_to_bottom(int(self.winId()))
+        elif desktop.keep_embedded(int(self.winId()), self.host):
+            log.info("Position derrière les icônes rétablie")
         if desktop.foreground_covers(self.screen_rect):
             fps = self.FPS_HIDDEN
         elif self.playback.playing or AUDIO.level > 0.02:
