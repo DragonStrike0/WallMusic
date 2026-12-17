@@ -1,11 +1,4 @@
-.venv*/
 .idea/
-__pycache__/
-*.pyc
-main.original.py
-build/
-dist/
-*.spec
+/target/
+/dist/
 wallmusic.log
-wallmusic-rs/target/
-wallmusic-rs/dist/
