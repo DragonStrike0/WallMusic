@@ -33,8 +33,10 @@ const OPEN: Shape = Shape { w: 520.0, h: 168.0, r: 28.0, s: 14.0 };
 const PEEK: Shape = Shape { w: 340.0, h: 54.0, r: 22.0, s: 10.0 };
 const VOLUME: Shape = Shape { w: 230.0, h: 44.0, r: 20.0, s: 10.0 };
 const REST_H: f32 = 5.0;
-const MAX_W: f32 = 600.0;
-const MAX_H: f32 = 200.0;
+const MAX_W: f32 = 760.0;
+/// Room around the body for the drop's squash and neck.
+const PAD: f32 = 24.0;
+const MAX_H: f32 = 240.0;
 const COVER: f32 = 124.0;
 const X0: f32 = 160.0; // open layout: text column
 const COL_W: f32 = 340.0;
@@ -194,6 +196,9 @@ pub struct Island {
     dwell: Option<Instant>,
     leave: Option<Instant>,
     gw: Spring,
+    /// The shape is growing (drop falling) rather than retracting; and the height it heads to.
+    grow: bool,
+    tgt_h: f32,
     gh: Spring,
     gr: Spring,
     gs: Spring,
@@ -285,7 +290,7 @@ impl Island {
                 pending_actions: Vec::new(), enabled: cfg.card.visible,
                 title: String::new(), artist: String::new(), lyric: String::new(), lyric_old: String::new(),
                 lyric_shown: String::new(), lyric_t: 1.0, playing: false, pos: 0.0, dur: 0.0, bass: 0.0, spectrum: [0.0; 4],
-                seek_preview: None, demo: None, painted: 0,
+                seek_preview: None, demo: None, painted: 0, grow: false, tgt_h: REST_H,
             })
         }
     }
@@ -368,7 +373,7 @@ impl Island {
 
     // ---- geometry ----
     /// Body origin (x) inside the window, in logical px.
-    fn body_x(&self) -> f32 { self.gs.x.max(0.0) + 2.0 }
+    fn body_x(&self) -> f32 { self.gs.x.max(0.0) + 2.0 + PAD }
 
     fn progress(&self) -> Option<f32> {
         if let Some((p, t)) = self.seek_preview { if t.elapsed() < Duration::from_millis(900) { return Some(p); } }
@@ -526,12 +531,23 @@ impl Island {
 
         // Shape springs: lively when opening, calmer when closing.
         let target = match self.mode { Mode::Open => OPEN, Mode::Peek => PEEK, Mode::Volume => VOLUME, Mode::Rest => rest(self.playing) };
-        let growing = target.h > self.gh.x + 0.5;
-        let (f, z) = if growing { (17.0, 0.62) } else { (20.0, 0.9) };
-        self.gw.step(target.w, dt, f, z);
-        self.gh.step(target.h, dt, f, z);
-        self.gr.step(target.r, dt, f, z);
-        self.gs.step(target.s, dt, f, z);
+        // A liquid drop: when it falls, the height leads and the width follows late (it stretches, then
+        // spreads and wobbles); when it is drawn back, the width goes first and the height follows.
+        // The neck joining it to the screen edge thickens with speed.
+        if (target.h - self.tgt_h).abs() > 0.1 { self.grow = target.h > self.tgt_h; self.tgt_h = target.h; }
+        if self.grow {
+            self.gh.step(target.h, dt, 14.0, 0.42);
+            self.gw.step(target.w, dt, 9.0, 0.5);
+            self.gr.step(target.r, dt, 12.0, 0.6);
+            let neck = target.s + (self.gh.v.abs() * 0.035).min(28.0);
+            self.gs.step(neck, dt, 11.0, 0.55);
+        } else {
+            self.gw.step(target.w, dt, 24.0, 0.9);
+            self.gh.step(target.h, dt, 15.0, 0.85);
+            self.gr.step(target.r, dt, 20.0, 0.9);
+            let neck = target.s + (self.gh.v.abs() * 0.03).min(22.0);
+            self.gs.step(neck, dt, 16.0, 0.8);
+        }
         self.gh.x = self.gh.x.max(2.0);
         self.gw.x = self.gw.x.max(20.0);
         let fade_in = 0.12;
@@ -570,7 +586,7 @@ impl Island {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let q = |v: f32, k: f32| (v * k).round() as i32;
-        for v in [q(self.gw.x, 4.0), q(self.gh.x, 4.0), q(self.gr.x, 2.0), q(self.gs.x, 4.0), q(self.open_a, 255.0),
+        for v in [q(self.gw.x, 4.0), q(self.gh.x, 4.0), q(self.gr.x, 2.0), q(self.gs.x, 4.0), q(self.gh.v, 0.05), q(self.open_a, 255.0),
                   q(self.peek_a, 255.0), q(self.vol_a, 255.0), q(self.vol, 1000.0), q(self.lyric_t, 60.0),
                   q(self.line[0], 255.0), q(self.line[1], 255.0), q(self.line[2], 255.0),
                   q(self.bg[0], 255.0), q(self.bg[1], 255.0), q(self.bg[2], 255.0)] { v.hash(&mut h); }
@@ -588,7 +604,8 @@ impl Island {
         h.finish()
     }
 
-    fn shape_path(&self, l: f32, w: f32, h: f32, r: f32, s: f32) -> Option<ID2D1PathGeometry> {
+    /// Drop outline. `taper` narrows the top (a hanging drop), `belly` bulges the bottom edge down.
+    fn shape_path(&self, l: f32, w: f32, h: f32, r: f32, s: f32, taper: f32, belly: f32) -> Option<ID2D1PathGeometry> {
         unsafe {
             let g = self.factory.CreatePathGeometry().ok()?;
             let sink = g.Open().ok()?;
@@ -596,20 +613,28 @@ impl Island {
             let s = s.min((h - rr).max(0.0)).max(0.0);
             let rgt = l + w;
             let c = 0.5523 * rr;
+            let (tl, tr) = (l + taper, rgt - taper);
+            let sy = h - rr;
             let bez = |p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| {
                 sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(p1.0, p1.1), point2: pt(p2.0, p2.1), point3: pt(p3.0, p3.1) });
             };
-            sink.BeginFigure(pt(l - s, -1.0), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(pt(l - s, 0.0));
+            sink.BeginFigure(pt(tl - s, -1.0), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(pt(tl - s, 0.0));
             // left "shoulder": a concave curve so the island seems to flow out of the screen edge
-            if s > 0.1 { bez((l - s * 0.45, 0.0), (l, s * 0.55), (l, s)); }
-            sink.AddLine(pt(l, h - rr));
-            bez((l, h - rr + c), (l + rr - c, h), (l + rr, h));
-            sink.AddLine(pt(rgt - rr, h));
-            bez((rgt - rr + c, h), (rgt, h - rr + c), (rgt, h - rr));
-            sink.AddLine(pt(rgt, s));
-            if s > 0.1 { bez((rgt, s * 0.55), (rgt + s * 0.45, 0.0), (rgt + s, 0.0)); }
-            sink.AddLine(pt(rgt + s, -1.0));
+            if s > 0.1 { bez((tl - s * 0.45, 0.0), (tl, s * 0.55), (tl, s)); }
+            // side: from the narrow neck out to the round body
+            if taper > 0.1 { bez((tl, s + (sy - s) * 0.55), (l, sy - (sy - s) * 0.35), (l, sy)); } else { sink.AddLine(pt(l, sy)); }
+            bez((l, sy + c), (l + rr - c, h), (l + rr, h));
+            let span = rgt - l - 2.0 * rr;
+            if belly.abs() > 0.05 && span > 1.0 {
+                bez((l + rr + span * 0.25, h + belly * 1.33), (rgt - rr - span * 0.25, h + belly * 1.33), (rgt - rr, h));
+            } else {
+                sink.AddLine(pt(rgt - rr, h));
+            }
+            bez((rgt - rr + c, h), (rgt, sy + c), (rgt, sy));
+            if taper > 0.1 { bez((rgt, sy - (sy - s) * 0.35), (tr, s + (sy - s) * 0.55), (tr, s)); } else { sink.AddLine(pt(rgt, s)); }
+            if s > 0.1 { bez((tr, s * 0.55), (tr + s * 0.45, 0.0), (tr + s, 0.0)); }
+            sink.AddLine(pt(tr + s, -1.0));
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close().ok()?;
             Some(g)
@@ -618,8 +643,16 @@ impl Island {
 
     fn paint(&mut self) {
         let (w, h, r, s) = (self.gw.x, self.gh.x, self.gr.x, self.gs.x.max(0.0));
-        let tw = w + 2.0 * s + 4.0;
-        let th = h.max(REST_H) + 2.0;
+        // Squash and stretch from the vertical speed (volume roughly kept): falling makes the drop
+        // thinner, longer and pointed at the neck; the rebound flattens and widens it.
+        let st = (self.gh.v / 1000.0).clamp(-1.0, 1.0);
+        let (stretch, squash) = if self.grow { (st.max(0.0), (-st).max(0.0)) } else { ((-st).max(0.0), 0.0) };
+        let wd = w * (1.0 - 0.10 * stretch + 0.07 * squash);
+        let taper = (wd * 0.22 * stretch).min(wd * 0.3);
+        let ripple = if h < 12.0 && self.playing { 1.5 * self.bass.min(1.0) } else { 0.0 }; // the line ripples on the bass
+        let belly = ((h * 0.12 * stretch).min(14.0) - 4.0 * squash + ripple).max(-1.0);
+        let tw = w + 2.0 * s + 4.0 + 2.0 * PAD;
+        let th = h.max(REST_H) + belly.max(0.0) + 3.0;
         let l = self.body_x();
         let rt = self.rt.clone();
         let f = &self.fonts;
@@ -634,14 +667,24 @@ impl Island {
             let breath = if self.playing { 0.7 + 0.3 * self.bass.min(1.0) } else { 0.35 };
             let col = lerp3(self.line, self.bg, k);
             let alpha = breath + (0.975 - breath) * k;
-            if let Some(g) = self.shape_path(l, w, h, r, s) {
+            let ld = l + (w - wd) / 2.0;
+            if let Some(g) = self.shape_path(ld, wd, h, r, s, taper, belly) {
                 rt.FillGeometry(&g, &solid(col, alpha), None);
+                // soft light on the upper part of the drop
+                if k > 0.05 {
+                    let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.09 * k } },
+                                 D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } }];
+                    if let Ok(coll) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(0.0, 0.0), endPoint: pt(0.0, h * 0.5) };
+                        if let Ok(b) = rt.CreateLinearGradientBrush(&props, None, &coll) { rt.FillGeometry(&g, &b, None); }
+                    }
+                }
                 if k > 0.0 {
                     // thin accent rim
                     rt.DrawGeometry(&g, &solid(self.line, 0.22 * k), 1.0, None);
                 }
             }
-            rt.PushAxisAlignedClip(&rect(l, 0.0, l + w, h), D2D1_ANTIALIAS_MODE_ALIASED);
+            rt.PushAxisAlignedClip(&rect(ld.max(l), 0.0, (ld + wd).min(l + w), h), D2D1_ANTIALIAS_MODE_ALIASED);
             let text = |s: &str, fmt: &IDWriteTextFormat, x: f32, y: f32, wd: f32, hh: f32, a: f32| {
                 if s.is_empty() || a <= 0.004 { return; }
                 let t: Vec<u16> = s.encode_utf16().collect();
@@ -664,7 +707,7 @@ impl Island {
             };
 
             // ---- open player ----
-            let openness = sm(0.0, 1.0, (h - REST_H) / (OPEN.h - REST_H));
+            let openness = sm(0.0, 1.0, (h - REST_H) / (OPEN.h - REST_H)).min(sm(0.55, 0.95, w / OPEN.w)); // wait for the drop to spread
             let oa = self.open_a;
             if oa > 0.004 {
                 let a_cov = oa * sm(0.35, 0.75, openness);
@@ -715,7 +758,7 @@ impl Island {
             }
 
             // ---- new track ----
-            let pa = self.peek_a * sm(26.0, 48.0, h) * (1.0 - oa);
+            let pa = self.peek_a * sm(26.0, 48.0, h) * sm(0.6, 0.92, w / PEEK.w) * (1.0 - oa);
             if pa > 0.004 {
                 cover(9.0, 8.0, 38.0, 11.0, pa);
                 text(&self.title, &f.peek_title, 56.0, 7.0, PEEK.w - 56.0 - 52.0, 20.0, pa);
@@ -730,7 +773,7 @@ impl Island {
             }
 
             // ---- volume ----
-            let va = self.vol_a * sm(24.0, 40.0, h) * (1.0 - oa);
+            let va = self.vol_a * sm(24.0, 40.0, h) * sm(0.6, 0.92, w / VOLUME.w) * (1.0 - oa);
             if va > 0.004 {
                 draw_icon(&rt, &self.factory, Icon::Speaker(self.vol), l + 22.0, 22.0, 14.0, &white(va));
                 let (vx, vw) = (l + 42.0, 136.0);
@@ -742,8 +785,8 @@ impl Island {
             if rt.EndDraw(None, None).is_err() { return; }
 
             // Resize the window to the shape and centre it on the top edge, in one call.
-            let pw = (tw * self.scale).ceil() as i32;
-            let ph = (th * self.scale).ceil() as i32;
+            let pw = (tw.min(MAX_W) * self.scale).ceil() as i32;
+            let ph = (th.min(MAX_H) * self.scale).ceil() as i32;
             let cx = (self.mon.left + self.mon.right) / 2;
             let dst = POINT { x: cx - pw / 2, y: self.mon.top };
             let src = POINT::default();
