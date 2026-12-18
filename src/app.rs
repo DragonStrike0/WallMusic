@@ -53,6 +53,9 @@ struct App {
     screens: Vec<Screen>,
     island: Island,
     menu_pending: bool,
+    upd: crate::update::Shared,
+    next_update_check: Instant,
+    upd_notified: bool,
     power: crate::power::Source,
     /// An app from power.pause_when is in front (or running): no wallpaper frames, island hidden.
     paused: bool,
@@ -172,6 +175,18 @@ fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let tip: Vec<u16> = "WallMusic".encode_utf16().collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid
+}
+
+/// Windows notification from the tray icon.
+fn tray_balloon(hwnd: HWND, title: &str, text: &str) {
+    let mut nid = tray_data(hwnd);
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    let t: Vec<u16> = title.encode_utf16().take(63).collect();
+    nid.szInfoTitle[..t.len()].copy_from_slice(&t);
+    let m: Vec<u16> = text.encode_utf16().take(255).collect();
+    nid.szInfo[..m.len()].copy_from_slice(&m);
+    unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &nid); }
 }
 
 fn add_tray(hwnd: HWND, icon: HICON) {
@@ -334,6 +349,15 @@ impl App {
                 add(m, 451, &format!("Pause quand « {app} » est au premier plan"), on);
             }
             sep();
+            if self.cfg.updates.enabled && !self.cfg.updates.repo.trim().is_empty() {
+                let st = self.upd.lock().unwrap();
+                match (&st.latest, st.busy) {
+                    (Some(r), false) => add(m, 460, &format!("Installer la mise à jour {}", r.version), false),
+                    (Some(_), true) => add(m, 0, "Téléchargement de la mise à jour…", false),
+                    (None, true) => add(m, 0, "Recherche de mises à jour…", false),
+                    (None, false) => add(m, 461, "Rechercher les mises à jour", false),
+                }
+            }
             add(m, 430, "Démarrer avec Windows", crate::autostart::is_enabled());
             add(m, 440, "Recharger la config", false);
             add(m, 441, "Éditer la config", false);
@@ -350,6 +374,8 @@ impl App {
             250..=259 if id - 250 < SPEEDS.len() => { self.cfg.general.speed = SPEEDS[id - 250].1; self.save_cfg(); }
             200..=249 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.save_cfg(); }
             300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.save_cfg(); }
+            460 => { let r = self.upd.lock().unwrap().latest.clone(); if let Some(r) = r { crate::update::download(r, self.upd.clone()); } }
+            461 => crate::update::check(self.cfg.updates.repo.trim().to_string(), self.upd.clone()),
             450 => { self.cfg.power.battery_saver = !self.cfg.power.battery_saver; self.save_cfg(); }
             451 => if let Some(app) = self.last_app.clone() {
                 let l = &mut self.cfg.power.pause_when;
@@ -472,9 +498,32 @@ impl App {
         }
     }
 
+    /// Update check once a day (first one 30 s after start), notification, install when downloaded.
+    fn check_updates(&mut self) {
+        let repo = self.cfg.updates.repo.trim().to_string();
+        if !self.cfg.updates.enabled || repo.is_empty() { return; }
+        let now = Instant::now();
+        if now >= self.next_update_check {
+            self.next_update_check = now + Duration::from_secs(24 * 3600);
+            crate::update::check(repo, self.upd.clone());
+        }
+        let (latest, downloaded) = { let s = self.upd.lock().unwrap(); (s.latest.clone(), s.downloaded.clone()) };
+        if let Some(r) = latest {
+            if !self.upd_notified {
+                self.upd_notified = true;
+                tray_balloon(self.tray, &format!("WallMusic {} est disponible", r.version), "Installez-la depuis le menu de l'icône WallMusic.");
+            }
+        }
+        if let Some(path) = downloaded {
+            self.upd.lock().unwrap().downloaded = None;
+            if crate::update::install(&path) { self.quit = true; }
+        }
+    }
+
     fn watchdog(&mut self) {
         self.island.watchdog();
         self.check_power();
+        self.check_updates();
         // config.json edited by hand: apply it without restarting
         let m = Config::mtime();
         if m.is_some() && m != self.cfg_mtime {
@@ -655,10 +704,20 @@ pub fn run() {
         let args: Vec<String> = std::env::args().collect();
         let multi = args.iter().any(|a| a == "--multi");
         let quit_after = args.iter().position(|a| a == "--quit-after").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u64>().ok());
-        let _mutex = CreateMutexW(None, false, w!("WallMusic_single_instance"));
+        // Right after an update the previous version is still quitting: wait for it (up to 10 s).
+        let updated = args.iter().any(|a| a == "--updated");
+        let mut _mutex = CreateMutexW(None, false, w!("WallMusic_single_instance"));
+        let mut tries = 0;
+        while updated && GetLastError() == ERROR_ALREADY_EXISTS && tries < 50 {
+            if let Ok(h) = _mutex { let _ = CloseHandle(h); }
+            std::thread::sleep(Duration::from_millis(200));
+            tries += 1;
+            _mutex = CreateMutexW(None, false, w!("WallMusic_single_instance"));
+        }
         if GetLastError() == ERROR_ALREADY_EXISTS && !multi { return; }
         crate::log::init(&config::exe_dir().join("wallmusic.log"));
         crate::info!("WallMusic {} démarré", env!("CARGO_PKG_VERSION"));
+        crate::update::cleanup();
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
 
         let mut cfg = Config::load();
@@ -695,7 +754,7 @@ pub fn run() {
 
         let now = Instant::now();
         let mut app = App {
-            cfg, gpu, screens: Vec::new(), island, menu_pending: false, power: crate::power::source(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
+            cfg, gpu, screens: Vec::new(), island, menu_pending: false, upd: Default::default(), next_update_check: now + Duration::from_secs(30), upd_notified: false, power: crate::power::source(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
             lyr_slot: Arc::new(Mutex::new(None)), lyr: (0, Vec::new()), lyr_due: None,
             pal: Palette::default(), pal_target: Palette::default(), cover_pal: None, track_seen: 0, last_playing: now, pending: None,
             tray, waiting_desktop: 0, rebuild_at: None, last: now, next_frame: now, next_card: now,

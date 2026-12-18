@@ -15,6 +15,7 @@ mod lyrics_view;
 mod media;
 mod power;
 mod render;
+mod update;
 
 fn main() {
     app::run();
