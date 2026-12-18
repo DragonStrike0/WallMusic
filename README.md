@@ -5,9 +5,9 @@ WallMusic est un fond d'écran animé pour Windows 10/11 qui réagit à la musiq
 - les couleurs viennent de la pochette ;
 - les effets suivent la basse, les médiums et le tempo ;
 - les paroles s'affichent synchronisées ;
-- une carte flottante permet de piloter la lecture.
+- une « bulle musicale » accrochée en haut de l'écran permet de piloter la lecture.
 
-Le programme est écrit en Rust, avec Direct3D 11 pour les effets et Direct2D pour la carte. Il tient en un seul `.exe` d'environ 0,7 Mo, sans rien à installer. Mesures à 60 images/s sur un écran 2880×1800 : environ 32 Mo de RAM et 6 à 15 % d'un cœur CPU.
+Le programme est écrit en Rust, avec Direct3D 11 pour les effets et Direct2D pour le texte et la bulle. Il tient en un seul `.exe` d'environ 0,7 Mo, sans rien à installer. Mesures à 60 images/s sur un écran 2880×1800 : environ 32 Mo de RAM et 6 à 15 % d'un cœur CPU.
 
 ## Compiler et lancer
 
@@ -25,7 +25,7 @@ Tout se règle depuis l'icône de la zone de notification :
 - effet ;
 - intensité ;
 - images par seconde (jusqu'à 60) ;
-- carte ;
+- bulle musicale ;
 - paroles ;
 - démarrage avec Windows.
 
@@ -49,9 +49,19 @@ Tout se règle depuis l'icône de la zone de notification :
 | `general.wallpaper_mode` | `desktop` (derrière les icônes) ou `window` (fenêtre en arrière-plan) |
 | `general.intensity` / `general.fps` | Force des réactions ; images par seconde |
 | `general.render_scale` | `auto`, ou de 0.25 à 1.0 : résolution interne des effets. Plus bas = moins de GPU |
-| `card.auto_hide_minutes` | Masque la carte quand rien ne joue depuis X minutes (0 = jamais) |
-| `card.x` / `card.y` | Position de la carte, enregistrée quand on la déplace à la souris |
+| `card.visible` | Affiche la bulle musicale en haut de l'écran |
 | `text.*` | Polices et tailles. Les polices du dossier `Fonts` (ex. `Bonheur Royale`) sont disponibles |
+
+## Bulle musicale
+
+Au repos, c'est un fin trait aux couleurs de la pochette, centré en haut de l'écran principal, qui respire sur la basse.
+
+- **Ouverture** : laissez la souris un instant dessus, ou poussez-la contre le bord haut juste au-dessus. La bulle « tombe » du bord de l'écran avec un ressort.
+- **Contenu** : pochette, titre, artiste, ligne de paroles, boutons, volume, barre de progression avec les temps.
+- **Nouveau morceau** : elle montre le titre pendant 3 s.
+- **Volume changé** (clavier, Windows ou ailleurs) : elle montre le niveau pendant 1,5 s.
+- **Gestes** : clic sur le trait = lecture/pause, molette = volume, clic molette = morceau suivant.
+- Elle se cache quand un jeu ou une vidéo est en plein écran. Hors de sa forme, les clics passent aux fenêtres en dessous.
 
 ## Paroles
 
@@ -72,7 +82,7 @@ src/
   image.rs       décodage de la pochette (WIC), flou, palette
   render.rs      rendu Direct3D 11 + paroles Direct2D
   shaders/       effets en HLSL
-  card.rs        carte flottante
+  island.rs      bulle musicale en haut de l'écran
   desktop.rs     intégration derrière les icônes (y compris Windows 11 24H2+)
   autostart.rs   démarrage avec Windows
   config.rs      config.json
@@ -82,4 +92,5 @@ Options de test :
 
 - `--multi` lance le programme même si une autre instance tourne ;
 - `--quit-after N` le ferme au bout de N secondes ;
-- `--demo-lyrics` affiche le fond au premier plan avec de fausses paroles, pour juger le rendu.
+- `--demo-lyrics` affiche le fond au premier plan avec de fausses paroles, pour juger le rendu ;
+- `--demo-island` fait passer la bulle par tous ses états (nouveau morceau, volume, ouverte).

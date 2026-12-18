@@ -3,11 +3,11 @@
 mod app;
 mod audio;
 mod autostart;
-mod card;
 mod config;
 mod desktop;
 mod fft;
 mod image;
+mod island;
 mod log;
 mod lyrics;
 mod lyrics_view;

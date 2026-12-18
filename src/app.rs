@@ -1,9 +1,9 @@
 //! Main loop, tray icon and menu, screens, watchdog.
 use crate::audio::{self, AudioState};
-use crate::card::{Action, Card};
+use crate::island::{Action, Island};
 use crate::config::{self, Config};
 use crate::desktop::{self, Placement};
-use crate::image::{self, Palette};
+use crate::image::Palette;
 use crate::lyrics;
 use crate::media::{self, Cmd};
 use crate::render::{EffectState, Gpu, LyricsFrame, Surface, EFFECTS};
@@ -43,13 +43,14 @@ struct Screen {
     fx: EffectState,
 }
 
-enum Change { Effect(String), Track(Option<Arc<Vec<u8>>>) }
+enum Change { Effect, Track(Option<Arc<Vec<u8>>>) }
 
 struct App {
     cfg: Config,
     gpu: Gpu,
     screens: Vec<Screen>,
-    card: Card,
+    island: Island,
+    menu_pending: bool,
     audio_rx: audio::Shared,
     astate: AudioState,
     media: media::Shared,
@@ -85,6 +86,11 @@ unsafe extern "system" fn tray_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => { add(EV_DISPLAY); LRESULT(0) }
+        // While the tray menu is open its modal loop runs instead of ours: keep animating from a timer.
+        WM_TIMER => {
+            APP.with(|a| if let Ok(mut g) = a.try_borrow_mut() { if let Some(app) = g.as_mut() { app.step(); } });
+            LRESULT(0)
+        }
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => { if wp.0 != 0 { add(EV_QUIT); } LRESULT(0) }
         WM_CLOSE => { add(EV_QUIT); LRESULT(0) }
@@ -93,13 +99,14 @@ unsafe extern "system" fn tray_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     }
 }
 
-/// Mouse messages of the card window (called from its window procedure).
-pub fn card_event(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+/// Mouse messages of the island window (called from its window procedure).
+pub fn island_event(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     APP.with(|a| {
         let Ok(mut g) = a.try_borrow_mut() else { return false };
         let Some(app) = g.as_mut() else { return false };
-        let (handled, act) = app.card.mouse(msg, wp, lp);
-        if let Some(act) = act { app.card_action(act); }
+        let handled = app.island.mouse(msg, wp, lp);
+        for act in app.island.take_actions() { app.island_action(act); }
+        if handled { app.next_card = Instant::now(); } // immediate visual feedback
         handled
     })
 }
@@ -206,7 +213,7 @@ impl App {
 
     fn embedded(&self) -> bool { self.screens.iter().any(|s| s.place.host.is_some()) }
 
-    fn card_action(&mut self, act: Action) {
+    fn island_action(&mut self, act: Action) {
         match act {
             Action::Prev => { let _ = self.cmd.send(Cmd::Prev); }
             Action::Next => { let _ = self.cmd.send(Cmd::Next); }
@@ -218,14 +225,14 @@ impl App {
                 m.at = Some(Instant::now());
                 let _ = self.cmd.send(Cmd::Seek(pos));
             }
-            Action::Moved(x, y) => { self.cfg.card.x = Some(x); self.cfg.card.y = Some(y); self.cfg.save(); }
         }
     }
 
     fn set_effect(&mut self, key: &str) {
         self.cfg.general.active_effect = key.to_string();
         self.cfg.save();
-        self.begin_change(Change::Effect(key.to_string()));
+        // Compiled in the background; the crossfade starts when it is ready (no hitch).
+        self.gpu.request_effect(key);
     }
 
     /// Snapshot the current frame, then apply the change after it (crossfade).
@@ -238,21 +245,21 @@ impl App {
 
     fn apply_change(&mut self) {
         match self.pending.take() {
-            Some(Change::Effect(k)) => {
-                self.gpu.set_effect(&k);
+            Some(Change::Effect) => {
+                self.gpu.swap_effect();
                 for s in &mut self.screens { s.fx = EffectState::default(); }
             }
             Some(Change::Track(cover)) => {
                 let pal = self.gpu.set_cover(cover.as_deref().map(|v| v.as_slice()));
-                self.card.set_cover(cover.as_deref().map(|v| v.as_slice()));
+                self.island.set_cover(cover.as_deref().map(|v| v.as_slice()));
                 self.pal_target = pal.unwrap_or_default();
-                self.card.target_bg = image::card_color(self.pal_target.main);
+                self.island.set_palette(self.pal_target.main, self.pal_target.accent);
             }
             None => {}
         }
     }
 
-    fn menu(&mut self) {
+    fn build_menu(&self) -> HMENU {
         unsafe {
             let m = CreatePopupMenu().unwrap();
             let add = |menu: HMENU, id: usize, label: &str, checked: bool| {
@@ -274,9 +281,7 @@ impl App {
             for (i, n) in FPS_CHOICES.iter().enumerate() { add(s, 300 + i, &n.to_string(), *n == self.cfg.general.fps); }
             let sep = || { let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null()); };
             sep();
-            add(m, 400, "Afficher la carte", self.cfg.card.visible);
-            add(m, 401, "Carte au premier plan", self.cfg.card.always_on_top);
-            add(m, 402, "Replacer la carte en bas à droite", false);
+            add(m, 400, "Bulle musicale en haut de l'écran", self.cfg.card.visible);
             sep();
             add(m, 410, "Paroles", self.cfg.lyrics.enabled);
             add(m, 411, "Paroles sur le fond d'écran", self.cfg.lyrics.on_wallpaper);
@@ -287,14 +292,7 @@ impl App {
             add(m, 442, "Ouvrir le journal", false);
             sep();
             add(m, 499, "Quitter", false);
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.tray);
-            let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, self.tray, None).0 as usize;
-            let _ = PostMessageW(self.tray, WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(m);
-            self.menu_command(id);
+            m
         }
     }
 
@@ -303,13 +301,7 @@ impl App {
             100..=199 if id - 100 < EFFECTS.len() => self.set_effect(EFFECTS[id - 100].0),
             200..=299 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.cfg.save(); }
             300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.cfg.save(); }
-            400 => {
-                self.cfg.card.visible = !self.cfg.card.visible;
-                self.last_playing = Instant::now(); // don't auto-hide right away
-                self.cfg.save();
-            }
-            401 => { self.cfg.card.always_on_top = !self.cfg.card.always_on_top; self.card.set_on_top(self.cfg.card.always_on_top); self.cfg.save(); }
-            402 => { self.cfg.card.x = None; self.cfg.card.y = None; self.cfg.save(); self.card.restore_position(&self.cfg); }
+            400 => { self.cfg.card.visible = !self.cfg.card.visible; self.cfg.save(); }
             410 => {
                 self.cfg.lyrics.enabled = !self.cfg.lyrics.enabled;
                 self.cfg.save();
@@ -329,20 +321,19 @@ impl App {
     fn reload(&mut self) {
         let mode = self.cfg.general.wallpaper_mode.clone();
         self.cfg = Config::load();
-        self.card.apply_text(&self.cfg);
-        self.card.set_on_top(self.cfg.card.always_on_top);
-        self.card.restore_position(&self.cfg);
+        self.island.apply_text(&self.cfg);
         if self.cfg.general.wallpaper_mode != mode {
             crate::info!("Recréation du fond animé (mode changé)");
             self.destroy_screens();
             self.rebuild_at = Some(Instant::now() + Duration::from_millis(500));
         }
-        self.begin_change(Change::Effect(self.effect()));
+        let eff = self.effect();
+        self.gpu.request_effect(&eff);
         crate::info!("Configuration rechargée");
     }
 
     fn watchdog(&mut self) {
-        self.card.sync_volume();
+        self.island.watchdog();
         if self.waiting_desktop > 0 {
             if desktop::desktop_ready() {
                 self.waiting_desktop += 1;
@@ -387,7 +378,7 @@ impl App {
             self.destroy_screens();
             self.rebuild_at = Some(Instant::now() + Duration::from_millis(800));
         }
-        if ev & EV_MENU != 0 { self.menu(); }
+        if ev & EV_MENU != 0 { self.menu_pending = true; }
     }
 
     /// One iteration of the main loop. Returns how long to wait.
@@ -407,8 +398,9 @@ impl App {
         if snap.playing { self.last_playing = now; }
         if snap.track_id != self.track_seen {
             self.track_seen = snap.track_id;
-            self.card.title = if snap.title.is_empty() { "En attente".into() } else { snap.title.clone() };
-            self.card.artist = snap.artist.clone();
+            self.island.title = snap.title.clone();
+            self.island.artist = snap.artist.clone();
+            self.island.peek_track();
             self.lyr = (snap.track_id, Vec::new());
             if self.cfg.lyrics.enabled && !snap.title.is_empty() {
                 self.lyr_due = Some((now + Duration::from_millis(1200), snap.track_id)); // let the duration arrive
@@ -439,17 +431,22 @@ impl App {
             lyrics::current(&self.lyr.1, pos).map(|(a, b, t)| (a.to_string(), b.to_string(), t))
         } else { None };
 
-        // card (~30 Hz)
+        // island (fast while it animates, slow at rest)
         if now >= self.next_card {
-            self.next_card = now + Duration::from_millis(33);
-            self.card.playing = snap.playing;
-            self.card.dur = snap.dur;
-            if self.card.progress.is_none() || !self.card.under_mouse() || snap.playing { self.card.progress = snap.progress(); }
-            self.card.lyric = cur.as_ref().map(|c| if c.0.is_empty() { "♪".to_string() } else { c.0.clone() }).unwrap_or_default();
-            let mins = self.cfg.card.auto_hide_minutes;
-            let wanted = self.cfg.card.visible && !(mins > 0.0 && now.duration_since(self.last_playing).as_secs_f32() > mins * 60.0);
-            self.card.tick(wanted);
+            let isl = &mut self.island;
+            isl.enabled = self.cfg.card.visible;
+            isl.playing = snap.playing;
+            isl.dur = snap.dur;
+            isl.pos = snap.position();
+            isl.lyric = cur.as_ref().map(|c| if c.0.is_empty() { "♪".to_string() } else { c.0.clone() }).unwrap_or_default();
+            isl.bass = self.astate.bass_s;
+            for i in 0..4 { isl.spectrum[i] = self.astate.spectrum[i * 4..i * 4 + 4].iter().sum::<f32>() / 4.0; }
+            let wait = isl.tick();
+            self.next_card = now + wait;
+            for act in self.island.take_actions() { self.island_action(act); }
         }
+        // A newly chosen effect finished compiling in the background: crossfade to it.
+        if self.gpu.effect_ready() { self.begin_change(Change::Effect); }
 
         if now >= self.next_watch {
             self.next_watch = now + Duration::from_secs(2);
@@ -459,7 +456,7 @@ impl App {
         // wallpaper frame
         if now >= self.next_frame {
             let fps = self.cfg.general.fps.clamp(5, 144) as f32;
-            let own: Vec<HWND> = std::iter::once(self.card.hwnd).collect();
+            let own: Vec<HWND> = std::iter::once(self.island.hwnd).collect();
             let idle = !snap.playing && !self.astate.active();
             let k = 1.0 - (-dt / 0.6).exp();
             self.pal.lerp(&self.pal_target, k);
@@ -540,11 +537,12 @@ pub fn run() {
         let audio_rx = audio::start(stop.clone());
         let (tx, rx) = media::sender_pair();
         let media = media::start(stop.clone(), rx);
-        let card = Card::new(&cfg).expect("card");
+        let mut island = Island::new(&cfg).expect("island");
+        if args.iter().any(|a| a == "--demo-island") { island.demo = Some(Instant::now()); }
 
         let now = Instant::now();
         let mut app = App {
-            cfg, gpu, screens: Vec::new(), card, audio_rx, astate: AudioState::default(), media, cmd: tx,
+            cfg, gpu, screens: Vec::new(), island, menu_pending: false, audio_rx, astate: AudioState::default(), media, cmd: tx,
             lyr_slot: Arc::new(Mutex::new(None)), lyr: (0, Vec::new()), lyr_due: None,
             pal: Palette::default(), pal_target: Palette::default(), track_seen: 0, last_playing: now, pending: None,
             tray, waiting_desktop: 0, rebuild_at: None, last: now, next_frame: now, next_card: now,
@@ -572,6 +570,24 @@ pub fn run() {
                 (w, app.quit)
             });
             if quit || quit_after.map_or(false, |s| now.elapsed().as_secs() >= s) { break; }
+            // Tray menu: shown outside of the App borrow; a timer keeps the wallpaper animating meanwhile.
+            let menu = APP.with(|a| {
+                let mut g = a.borrow_mut();
+                let app = g.as_mut().unwrap();
+                std::mem::take(&mut app.menu_pending).then(|| (app.build_menu(), app.tray))
+            });
+            if let Some((m, tray)) = menu {
+                SetTimer(tray, 1, 10, None);
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = SetForegroundWindow(tray);
+                let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, tray, None).0 as usize;
+                let _ = KillTimer(tray, 1);
+                let _ = PostMessageW(tray, WM_NULL, WPARAM(0), LPARAM(0));
+                let _ = DestroyMenu(m);
+                APP.with(|a| if let Some(app) = a.borrow_mut().as_mut() { app.menu_command(id); });
+                continue;
+            }
             if wait > Duration::from_micros(200) {
                 let due = -((wait.as_nanos() / 100) as i64);
                 let _ = SetWaitableTimer(timer, &due, 0, None, None, false);

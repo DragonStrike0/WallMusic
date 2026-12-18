@@ -188,12 +188,6 @@ pub fn monitors() -> Vec<RECT> {
     out
 }
 
-pub fn primary_work_area() -> RECT {
-    let mut r = RECT::default();
-    unsafe { let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
-    r
-}
-
 /// The foreground window is maximised or full screen on this monitor (wallpaper hidden).
 pub fn foreground_covers(m: &RECT, own: &[HWND]) -> bool {
     if demo() { return false; }
@@ -206,6 +200,20 @@ pub fn foreground_covers(m: &RECT, own: &[HWND]) -> bool {
         let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
         if cx < m.left || cx >= m.right || cy < m.top || cy >= m.bottom { return false; }
         IsZoomed(fg).as_bool() || (r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom)
+    }
+}
+
+/// A full-screen app (game, video) is in front on this monitor: the island hides. Maximised windows don't count.
+pub fn foreground_fullscreen(m: &RECT, own: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg == own { return false; }
+        if matches!(class_name(fg).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") { return false; }
+        // A maximised window also covers the screen when the taskbar auto-hides: that is not full screen.
+        if IsZoomed(fg).as_bool() { return false; }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() { return false; }
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
     }
 }
 

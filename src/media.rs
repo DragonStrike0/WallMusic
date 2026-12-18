@@ -28,9 +28,6 @@ impl Snapshot {
         let p = self.pos + extra;
         if self.dur > 0.0 { p.min(self.dur) } else { p }
     }
-    pub fn progress(&self) -> Option<f32> {
-        (self.dur > 0.0).then(|| (self.position() / self.dur).clamp(0.0, 1.0) as f32)
-    }
 }
 
 pub type Shared = Arc<Mutex<Snapshot>>;

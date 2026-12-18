@@ -81,6 +81,8 @@ pub struct Gpu {
     blend_ps: ID3D11PixelShader,
     blit_ps: ID3D11PixelShader,
     ps: Option<(String, ID3D11PixelShader)>,
+    next_ps: Option<(String, ID3D11PixelShader)>,
+    compiling: Option<(String, std::sync::mpsc::Receiver<Option<Vec<u8>>>)>,
     cb: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     alpha_blend: ID3D11BlendState,
@@ -186,7 +188,7 @@ impl Gpu {
             d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-            Ok(Gpu { device, ctx, factory, vs: vs.unwrap(), blend_ps: blend_ps.unwrap(), blit_ps: blit_ps.unwrap(), ps: None,
+            Ok(Gpu { device, ctx, factory, vs: vs.unwrap(), blend_ps: blend_ps.unwrap(), blit_ps: blit_ps.unwrap(), ps: None, next_ps: None, compiling: None,
                      cb: cb.unwrap(), sampler: sampler.unwrap(), alpha_blend: alpha_blend.unwrap(), cover: None, cover_blur: None,
                      d2d, dwrite })
         }
@@ -205,6 +207,43 @@ impl Gpu {
             },
             Err(e) => crate::warn!("Effet {key} indisponible : {e}"),
         }
+    }
+
+    /// Starts compiling an effect on a worker thread, so the wallpaper keeps running meanwhile.
+    pub fn request_effect(&mut self, key: &str) {
+        let key = if EFFECTS.iter().any(|(k, _)| *k == key) { key } else { "ribbon" };
+        if self.ps.as_ref().map_or(false, |(k, _)| k == key) { self.compiling = None; self.next_ps = None; return; }
+        if self.compiling.as_ref().map_or(false, |(k, _)| k == key) { return; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let k = key.to_string();
+        let _ = std::thread::Builder::new().name("shader".into()).stack_size(1 << 20).spawn(move || {
+            let code = compile(&[(&format!("ps_{k}"), "ps_4_0")]).ok().and_then(|mut v| v.pop());
+            let _ = tx.send(code);
+        });
+        self.compiling = Some((key.to_string(), rx));
+    }
+
+    /// True once a requested effect is compiled and ready to be swapped in with `swap_effect`.
+    pub fn effect_ready(&mut self) -> bool {
+        let Some((k, rx)) = &self.compiling else { return false };
+        match rx.try_recv() {
+            Ok(Some(code)) => {
+                let k = k.clone();
+                self.compiling = None;
+                let mut ps = None;
+                if unsafe { self.device.CreatePixelShader(&code, None, Some(&mut ps)) }.is_ok() {
+                    self.next_ps = Some((k, ps.unwrap()));
+                    return true;
+                }
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            _ => { self.compiling = None; false }
+        }
+    }
+
+    pub fn swap_effect(&mut self) {
+        if let Some(n) = self.next_ps.take() { self.ps = Some(n); }
     }
 
     fn texture(&self, img: &image::Image) -> Option<ID3D11ShaderResourceView> {
