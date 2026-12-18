@@ -185,6 +185,11 @@ pub struct Island {
     pub vol: f32,
     scale: f32,
     mon: RECT,
+    /// Work area of that monitor: the island hangs from its top (or bottom) edge.
+    area: RECT,
+    opts: crate::config::IslandCfg,
+    /// Height of the last painted window, logical px (to map mouse positions when anchored at the bottom).
+    last_th: f32,
     // look
     line: Rgb,
     line_t: Rgb,
@@ -249,7 +254,7 @@ impl Island {
             RegisterClassW(&wc);
             let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, w!("WallMusicIsland"),
                                        w!("WallMusic"), WS_POPUP, 0, 0, 1, 1, None, None, inst, None)?;
-            let scale = (GetDpiForSystem() as f32 / 96.0).max(1.0);
+            let scale = (GetDpiForSystem() as f32 / 96.0).max(1.0) * cfg.island.scale.clamp(0.6, 1.6);
             let (bw, bh) = ((MAX_W * scale).ceil() as i32, (MAX_H * scale).ceil() as i32);
 
             let screen = GetDC(None);
@@ -282,7 +287,7 @@ impl Island {
             let accent = [0.31, 0.47, 0.78];
             Ok(Island {
                 hwnd, dc, dib, old_bmp, rt, factory, dwrite, fonts_coll, fonts, cover: None,
-                vol_seen: vol_changes.load(Ordering::Relaxed), vol_changes, volume, vol, scale, mon: primary_monitor(),
+                vol_seen: vol_changes.load(Ordering::Relaxed), vol_changes, volume, vol, scale, mon: pick_monitor(&cfg.island).0, area: pick_monitor(&cfg.island).1, opts: cfg.island.clone(), last_th: 0.0,
                 line: accent, line_t: accent, bg: dark, bg_t: dark,
                 mode: Mode::Rest, mode_until: None, dwell: None, leave: None,
                 gw: Spring::new(r.w), gh: Spring::new(r.h), gr: Spring::new(r.r), gs: Spring::new(r.s),
@@ -343,6 +348,7 @@ impl Island {
 
     /// New track: show it for 3 s (unless the player is open).
     pub fn peek_track(&mut self) {
+        if !self.opts.pop_on_track { return; }
         if !self.title.is_empty() && matches!(self.mode, Mode::Rest | Mode::Peek | Mode::Volume) {
             self.mode = Mode::Peek;
             self.mode_until = Some(Instant::now() + Duration::from_secs(3));
@@ -358,7 +364,7 @@ impl Island {
             self.vol_seen = self.vol_changes.load(Ordering::Relaxed);
             if let Some(v) = &self.volume { self.vol = unsafe { v.ep.GetMasterVolumeLevelScalar() }.unwrap_or(self.vol); }
         }
-        self.mon = primary_monitor();
+        if self.mode == Mode::Rest { (self.mon, self.area) = pick_monitor(&self.opts); }
         if self.shown {
             unsafe { let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
         }
@@ -375,6 +381,19 @@ impl Island {
     /// Body origin (x) inside the window, in logical px.
     fn body_x(&self) -> f32 { self.gs.x.max(0.0) + 2.0 + PAD }
 
+    fn bottom(&self) -> bool { self.opts.position == "bottom" }
+
+    /// Screen x of the body's centre.
+    fn anchor_cx(&self) -> f32 {
+        let m = 32.0 * self.scale;
+        let half = self.gw.x * self.scale / 2.0;
+        match self.opts.position.as_str() {
+            "top-left" => self.area.left as f32 + m + half,
+            "top-right" => self.area.right as f32 - m - half,
+            _ => (self.area.left + self.area.right) as f32 / 2.0,
+        }
+    }
+
     fn progress(&self) -> Option<f32> {
         if let Some((p, t)) = self.seek_preview { if t.elapsed() < Duration::from_millis(900) { return Some(p); } }
         (self.dur > 0.0).then(|| (self.pos / self.dur).clamp(0.0, 1.0) as f32)
@@ -390,7 +409,7 @@ impl Island {
             for (h, cx) in [(Hit::Prev, X0 + 17.0), (Hit::Play, X0 + 62.0), (Hit::Next, X0 + 107.0)] {
                 if (x - cx).abs() <= 20.0 { return h; }
             }
-            if self.volume.is_some() && x >= X0 + 160.0 && x <= X0 + COL_W + 6.0 { return Hit::Volume; }
+            if self.volume.is_some() && self.opts.show_volume && x >= X0 + 160.0 && x <= X0 + COL_W + 6.0 { return Hit::Volume; }
         }
         if self.dur > 0.0 && x >= X0 - 4.0 && x <= X0 + COL_W + 4.0 && (y - 140.0).abs() <= 9.0 { return Hit::Bar; }
         if x >= 0.0 && x <= self.gw.x && y <= self.gh.x { Hit::Body } else { Hit::None }
@@ -399,7 +418,8 @@ impl Island {
     // ---- mouse (window messages) ----
     pub fn mouse(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         let (px, py) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32);
-        let (x, y) = (px / self.scale - self.body_x(), py / self.scale);
+        let y = if self.bottom() { py / self.scale - (self.last_th - self.gh.x) } else { py / self.scale };
+        let x = px / self.scale - self.body_x();
         unsafe {
             match msg {
                 WM_SETCURSOR => {
@@ -479,7 +499,7 @@ impl Island {
         if n != self.vol_seen {
             self.vol_seen = n;
             if let Some(v) = &self.volume { self.vol = unsafe { v.ep.GetMasterVolumeLevelScalar() }.unwrap_or(self.vol); }
-            if self.mode != Mode::Open && self.press == Hit::None {
+            if self.opts.pop_on_volume && self.mode != Mode::Open && self.press == Hit::None {
                 self.mode = Mode::Volume;
                 self.mode_until = Some(now + Duration::from_millis(1500));
             }
@@ -494,8 +514,10 @@ impl Island {
         // Hover: open after a short rest on the line, or when the mouse presses against the top edge above it.
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
-        let cx = (self.mon.left + self.mon.right) as f32 / 2.0;
-        let (fx, fy) = (p.x as f32, (p.y - self.mon.top) as f32);
+        let cx = self.anchor_cx();
+        // distance from the edge the island hangs from
+        let fy = if self.bottom() { (self.area.bottom - 1 - p.y) as f32 } else { (p.y - self.area.top) as f32 };
+        let fx = p.x as f32;
         let near = |half: f32, below: f32| (fx - cx).abs() <= half * self.scale && fy >= -1.0 && fy <= below * self.scale;
         let window_hover = {
             let half = self.gw.x / 2.0 + 12.0;
@@ -513,7 +535,8 @@ impl Island {
             let edge = near(130.0, 1.0);
             let on_shape = near(self.gw.x / 2.0 + 8.0, self.gh.x.max(REST_H) + 6.0);
             if edge || on_shape {
-                let d = if edge { 120 } else { 150 };
+                let od = self.opts.open_delay_ms.clamp(0, 2000) as u64;
+                let d = if edge { od * 4 / 5 } else { od };
                 if now.duration_since(*self.dwell.get_or_insert(now)) >= Duration::from_millis(d) {
                     self.mode = Mode::Open;
                     self.dwell = None;
@@ -658,6 +681,11 @@ impl Island {
         let f = &self.fonts;
         unsafe {
             rt.BeginDraw();
+            let bottom = self.bottom();
+            let ident = windows::Foundation::Numerics::Matrix3x2::identity();
+            // At the bottom of the screen the drop rises from the edge: the shape is mirrored, the content is not.
+            if bottom { rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: 0.0, M32: th }); }
+            else { rt.SetTransform(&ident); }
             rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let solid = |c: Rgb, a: f32| rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a }, None).unwrap();
             let white = |a: f32| solid([1.0, 1.0, 1.0], a);
@@ -666,7 +694,7 @@ impl Island {
             let k = sm(6.0, 28.0, h);
             let breath = if self.playing { 0.7 + 0.3 * self.bass.min(1.0) } else { 0.35 };
             let col = lerp3(self.line, self.bg, k);
-            let alpha = breath + (0.975 - breath) * k;
+            let alpha = (breath + (0.975 - breath) * k) * self.opts.opacity.clamp(0.3, 1.0);
             let ld = l + (w - wd) / 2.0;
             if let Some(g) = self.shape_path(ld, wd, h, r, s, taper, belly) {
                 rt.FillGeometry(&g, &solid(col, alpha), None);
@@ -684,6 +712,7 @@ impl Island {
                     rt.DrawGeometry(&g, &solid(self.line, 0.22 * k), 1.0, None);
                 }
             }
+            if bottom { rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2::translation(0.0, th - h)); }
             rt.PushAxisAlignedClip(&rect(ld.max(l), 0.0, (ld + wd).min(l + w), h), D2D1_ANTIALIAS_MODE_ALIASED);
             let text = |s: &str, fmt: &IDWriteTextFormat, x: f32, y: f32, wd: f32, hh: f32, a: f32| {
                 if s.is_empty() || a <= 0.004 { return; }
@@ -721,8 +750,9 @@ impl Island {
                 text(&self.artist, &f.artist, X0, 46.0 + rise, COL_W, 20.0, 0.7 * a_txt);
                 // lyric line crossfade
                 let lt = self.lyric_t * self.lyric_t * (3.0 - 2.0 * self.lyric_t);
-                if lt < 1.0 { text(&self.lyric_old, &f.lyric, X0, 68.0 + rise - 6.0 * lt, COL_W, 20.0, 0.8 * a_txt * (1.0 - lt)); }
-                text(&self.lyric_shown, &f.lyric, X0, 68.0 + rise + 6.0 * (1.0 - lt), COL_W, 20.0, 0.8 * a_txt * lt);
+                let show_ly = self.opts.show_lyrics;
+                if show_ly && lt < 1.0 { text(&self.lyric_old, &f.lyric, X0, 68.0 + rise - 6.0 * lt, COL_W, 20.0, 0.8 * a_txt * (1.0 - lt)); }
+                if show_ly { text(&self.lyric_shown, &f.lyric, X0, 68.0 + rise + 6.0 * (1.0 - lt), COL_W, 20.0, 0.8 * a_txt * lt); }
 
                 // controls
                 let cy = 112.0 + (1.0 - a_ctl) * 6.0;
@@ -733,7 +763,7 @@ impl Island {
                 let ic = solid([0.06, 0.06, 0.08], a_ctl);
                 draw_icon(&rt, &self.factory, if self.playing { Icon::Pause } else { Icon::Play }, l + X0 + 62.0 + if self.playing { 0.0 } else { 1.5 }, cy, 15.0, &ic);
                 draw_icon(&rt, &self.factory, Icon::Next, l + X0 + 107.0, cy, 15.0, &white(a_ctl * hov(Hit::Next)));
-                if self.volume.is_some() {
+                if self.volume.is_some() && self.opts.show_volume {
                     draw_icon(&rt, &self.factory, Icon::Speaker(self.vol), l + X0 + 168.0, cy, 13.0, &white(0.8 * a_ctl));
                     let (vx, vw) = (l + X0 + 182.0, COL_W - 182.0);
                     let th2 = if matches!(self.hover, Hit::Volume) || self.press == Hit::Volume { 3.0 } else { 2.0 };
@@ -752,8 +782,10 @@ impl Island {
                     rt.FillRoundedRectangle(&rrect(l + X0, by - th2, l + X0 + COL_W * p, by + th2, th2), &solid(if hb { self.line } else { [1.0, 1.0, 1.0] }, a_ctl));
                     if hb { rt.FillEllipse(&D2D1_ELLIPSE { point: pt(l + X0 + COL_W * p, by), radiusX: 6.0, radiusY: 6.0 }, &white(a_ctl)); }
                     let cur = p as f64 * self.dur;
-                    text(&time_str(cur), &f.small, X0, 146.0, 80.0, 16.0, 0.6 * a_ctl);
-                    text(&format!("-{}", time_str(self.dur - cur)), &f.small_r, X0 + COL_W - 80.0, 146.0, 80.0, 16.0, 0.6 * a_ctl);
+                    if self.opts.show_times {
+                        text(&time_str(cur), &f.small, X0, 146.0, 80.0, 16.0, 0.6 * a_ctl);
+                        text(&format!("-{}", time_str(self.dur - cur)), &f.small_r, X0 + COL_W - 80.0, 146.0, 80.0, 16.0, 0.6 * a_ctl);
+                    }
                 }
             }
 
@@ -787,8 +819,10 @@ impl Island {
             // Resize the window to the shape and centre it on the top edge, in one call.
             let pw = (tw.min(MAX_W) * self.scale).ceil() as i32;
             let ph = (th.min(MAX_H) * self.scale).ceil() as i32;
-            let cx = (self.mon.left + self.mon.right) / 2;
-            let dst = POINT { x: cx - pw / 2, y: self.mon.top };
+            rt.SetTransform(&ident);
+            let left = (self.anchor_cx() - (self.body_x() + w / 2.0) * self.scale).round() as i32;
+            let dst = POINT { x: left, y: if bottom { self.area.bottom - ph } else { self.area.top } };
+            self.last_th = th.min(MAX_H);
             let src = POINT::default();
             let size = SIZE { cx: pw, cy: ph };
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
@@ -837,6 +871,17 @@ fn draw_icon(rt: &ID2D1DCRenderTarget, fac: &ID2D1Factory, icon: Icon, cx: f32, 
                 }
             }
         }
+    }
+}
+
+/// Monitor (full rectangle, work area) the island lives on: the primary one, or the one under the mouse.
+fn pick_monitor(o: &crate::config::IslandCfg) -> (RECT, RECT) {
+    unsafe {
+        let mut p = POINT::default();
+        if o.screen == "mouse" { let _ = GetCursorPos(&mut p); }
+        let m = MonitorFromPoint(p, if o.screen == "mouse" { MONITOR_DEFAULTTONEAREST } else { MONITOR_DEFAULTTOPRIMARY });
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(m, &mut mi).as_bool() { (mi.rcMonitor, mi.rcWork) } else { let r = primary_monitor(); (r, r) }
     }
 }
 

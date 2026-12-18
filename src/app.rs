@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+const ISLAND_POS: [(&str, &str); 4] = [("top", "En haut au centre"), ("top-left", "En haut à gauche"), ("top-right", "En haut à droite"), ("bottom", "En bas au centre")];
 const INTENSITIES: [(&str, f32); 3] = [("Douce", 0.6), ("Normale", 1.0), ("Forte", 1.6)];
 const FPS_CHOICES: [u32; 4] = [24, 30, 50, 60];
 const WM_TRAY: u32 = WM_APP + 1;
@@ -295,7 +296,18 @@ impl App {
             for (i, p) in crate::image::PRESETS.iter().enumerate() { add(s, 501 + i, p.1, th.mode == "preset" && th.preset == p.0); }
             if crate::image::parse_hex(&th.color).is_some() { add(s, 520, &format!("Couleur fixe ({})", th.color), th.mode == "fixed"); }
             sep();
-            add(m, 400, "Bulle musicale en haut de l'écran", self.cfg.card.visible);
+            let s = sub("Bulle musicale");
+            add(s, 400, "Afficher la bulle", self.cfg.card.visible);
+            let _ = AppendMenuW(s, MF_SEPARATOR, 0, PCWSTR::null());
+            for (i, (k, label)) in ISLAND_POS.iter().enumerate() { add(s, 600 + i, label, self.cfg.island.position == *k); }
+            let _ = AppendMenuW(s, MF_SEPARATOR, 0, PCWSTR::null());
+            let o = &self.cfg.island;
+            add(s, 610, "Paroles dans la bulle", o.show_lyrics);
+            add(s, 611, "Temps écoulé / restant", o.show_times);
+            add(s, 612, "Réglage du volume", o.show_volume);
+            add(s, 613, "Montrer chaque nouveau morceau", o.pop_on_track);
+            add(s, 614, "Montrer les changements de volume", o.pop_on_volume);
+            add(s, 615, "Suivre l'écran de la souris", o.screen == "mouse");
             sep();
             add(m, 410, "Paroles", self.cfg.lyrics.enabled);
             add(m, 411, "Paroles sur le fond d'écran", self.cfg.lyrics.on_wallpaper);
@@ -315,6 +327,24 @@ impl App {
             100..=199 if id - 100 < EFFECTS.len() => self.set_effect(EFFECTS[id - 100].0),
             200..=299 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.save_cfg(); }
             300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.save_cfg(); }
+            600..=609 if id - 600 < ISLAND_POS.len() => {
+                self.cfg.island.position = ISLAND_POS[id - 600].0.into();
+                self.save_cfg();
+                self.rebuild_island();
+            }
+            610..=615 => {
+                let o = &mut self.cfg.island;
+                match id {
+                    610 => o.show_lyrics = !o.show_lyrics,
+                    611 => o.show_times = !o.show_times,
+                    612 => o.show_volume = !o.show_volume,
+                    613 => o.pop_on_track = !o.pop_on_track,
+                    614 => o.pop_on_volume = !o.pop_on_volume,
+                    _ => o.screen = if o.screen == "mouse" { "primary".into() } else { "mouse".into() },
+                }
+                self.save_cfg();
+                self.rebuild_island();
+            }
             500 => { self.cfg.theme.mode = "cover".into(); self.save_cfg(); self.apply_theme(); }
             501..=519 if id - 501 < crate::image::PRESETS.len() => {
                 self.cfg.theme.mode = "preset".into();
