@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+const SPEEDS: [(&str, f32); 3] = [("Lente", 0.5), ("Normale", 1.0), ("Rapide", 1.7)];
 const ISLAND_POS: [(&str, &str); 4] = [("top", "En haut au centre"), ("top-left", "En haut à gauche"), ("top-right", "En haut à droite"), ("bottom", "En bas au centre")];
 const INTENSITIES: [(&str, f32); 3] = [("Douce", 0.6), ("Normale", 1.0), ("Forte", 1.6)];
 const FPS_CHOICES: [u32; 4] = [24, 30, 50, 60];
@@ -286,6 +287,9 @@ impl App {
             let s = sub("Intensité");
             let cur = INTENSITIES.iter().map(|x| x.1).min_by(|a, b| (a - self.cfg.general.intensity).abs().partial_cmp(&(b - self.cfg.general.intensity).abs()).unwrap()).unwrap();
             for (i, (label, v)) in INTENSITIES.iter().enumerate() { add(s, 200 + i, label, *v == cur); }
+            let s = sub("Vitesse");
+            let cur = SPEEDS.iter().map(|x| x.1).min_by(|a, b| (a - self.cfg.general.speed).abs().partial_cmp(&(b - self.cfg.general.speed).abs()).unwrap()).unwrap();
+            for (i, (label, v)) in SPEEDS.iter().enumerate() { add(s, 250 + i, label, *v == cur); }
             let s = sub("Images par seconde");
             for (i, n) in FPS_CHOICES.iter().enumerate() { add(s, 300 + i, &n.to_string(), *n == self.cfg.general.fps); }
             let sep = || { let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null()); };
@@ -325,7 +329,8 @@ impl App {
     fn menu_command(&mut self, id: usize) {
         match id {
             100..=199 if id - 100 < EFFECTS.len() => self.set_effect(EFFECTS[id - 100].0),
-            200..=299 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.save_cfg(); }
+            250..=259 if id - 250 < SPEEDS.len() => { self.cfg.general.speed = SPEEDS[id - 250].1; self.save_cfg(); }
+            200..=249 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.save_cfg(); }
             300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.save_cfg(); }
             600..=609 if id - 600 < ISLAND_POS.len() => {
                 self.cfg.island.position = ISLAND_POS[id - 600].0.into();
@@ -542,7 +547,8 @@ impl App {
             let idle = !snap.playing && !self.astate.active();
             let k = 1.0 - (-dt / 0.6).exp();
             self.pal.lerp(&self.pal_target, k);
-            let key = self.effect();
+            let key = self.gpu.current_effect();
+            let (params, speed) = crate::render::effect_params(&self.cfg, &key);
             let show = self.cfg.lyrics.enabled && self.cfg.lyrics.on_wallpaper && self.lyr.0 == self.track_seen;
             let cur_idx = lyrics::index(&self.lyr.1, pos);
             let mut drawn = false;
@@ -550,11 +556,11 @@ impl App {
             for s in &mut self.screens {
                 if desktop::foreground_covers(&s.rect, &own) { continue; } // hidden: don't draw at all
                 let aspect = s.surf.w as f32 / s.surf.h as f32;
-                s.fx.update(&key, fdt.max(dt), &self.astate, aspect);
+                s.fx.update(&key, fdt.max(dt) * speed, &self.astate, aspect);
                 if s.surf.trans > 0.0 { s.surf.trans = (s.surf.trans - fdt.max(dt) / 0.8).max(0.0); }
                 let frame = show.then(|| LyricsFrame { id: self.lyr.0, lines: &self.lyr.1, cur: cur_idx,
                     family: &self.cfg.text.font_family_lyrics, size: self.cfg.text.wallpaper_lyrics_size });
-                self.gpu.render(&mut s.surf, &s.fx, &self.astate, self.cfg.general.intensity, &self.pal, frame, fdt.max(dt));
+                self.gpu.render(&mut s.surf, &s.fx, &self.astate, self.cfg.general.intensity, &self.pal, params, frame, fdt.max(dt));
                 drawn = true;
                 self.frames += 1;
             }

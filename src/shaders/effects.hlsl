@@ -9,6 +9,7 @@ cbuffer Globals : register(b0)
     float4 spec[16];                                   // .x = band value
     float4 blobs[6];                                   // lava: x, y, radius (reference px, height = 1080)
     float4 extra;                                      // x: cover angle, y: star depth
+    float4 p0;       float4 p1;                        // per-effect settings (render::EFFECT_PARAMS)
 };
 
 Texture2D tex_cover : register(t0);   // sharp cover (spectrum)
@@ -58,21 +59,23 @@ float4 ps_ribbon(float4 pos : SV_Position) : SV_Target
     float2 q = pos.xy / res.y * 1080.0;           // reference pixels (height 1080)
     float px = 1080.0 / res.y;                     // one screen pixel in reference units (anti-aliasing)
     float3 col = c_bg.rgb;
-    float s = 1080.0 / 12.0;
+    float n = p0.x;                                // ribbon count
+    float s = 1080.0 / max(n - 3.0, 1.0);
     // Soft reaction: slow bass only, small amplitude change.
     float ampk = 1.0 + 0.25 * bass_s;
     [loop] for (int i = 0; i < 15; i++)
     {
         float fi = i;
+        if (fi >= n) break;
         float by = fi * s + s * 0.5;
-        float amp = lerp(50.0, 150.0, hash1(fi + 1.3)) * lerp(1.0, ampk, 0.4 + 0.6 * hash1(fi + 7.1));
+        float amp = lerp(50.0, 150.0, hash1(fi + 1.3)) * lerp(1.0, ampk, 0.4 + 0.6 * hash1(fi + 7.1)) * p0.y;
         float fr = lerp(0.002, 0.005, hash1(fi + 2.7));
         float sp = lerp(0.01, 0.03, hash1(fi + 3.1));
         float mfr = lerp(0.001, 0.003, hash1(fi + 4.9));
         float ph = hash1(fi + 5.5) * 6.28 + time * sp * 50.0;
         float o = sin(q.x * fr + ph) * amp + cos(q.x * mfr - ph) * 50.0;
         float top = by + o;
-        float bottom = top + 120.0 + sin(q.x * 0.005) * 60.0;
+        float bottom = top + (120.0 + sin(q.x * 0.005) * 60.0) * p0.z;
         float inside = smoothstep(top - px, top + px, q.y) * (1.0 - smoothstep(bottom - px, bottom + px, q.y));
         if (inside <= 0.0) continue;
         float4 c = ribbon_grad(saturate((q.y - (by - 100.0)) / 200.0));
@@ -88,12 +91,12 @@ float4 ps_lava(float4 pos : SV_Position) : SV_Target
     float3 col = c_bg.rgb;
     [unroll] for (int i = 0; i < 6; i++)
     {
-        float r = blobs[i].z * (1.0 + 0.15 * bass_s);
+        float r = blobs[i].z * (1.0 + 0.15 * bass_s) * p0.x;
         float d = length(q - blobs[i].xy) / r;
         if (d >= 1.0) continue;
         float4 c = d < 0.6 ? lerp(float4(c_main.rgb, (120.0 + 60.0 * pulse) / 255.0), float4(c_accent.rgb, (40.0 + 30.0 * bass_s) / 255.0), d / 0.6)
                            : lerp(float4(c_accent.rgb, (40.0 + 30.0 * bass_s) / 255.0), float4(c_bg.rgb, 0.0), (d - 0.6) / 0.4);
-        float3 src = c.rgb * c.a;
+        float3 src = c.rgb * saturate(c.a * p0.y);
         col = 1.0 - (1.0 - col) * (1.0 - src);   // screen blend
     }
     return float4(col, 1);
@@ -107,7 +110,7 @@ float4 ps_cover(float4 pos : SV_Position) : SV_Target
     if (cover_ok > 0.5)
     {
         float aspect = res.x / res.y;
-        float s = 1.0 + 0.04 * bass_s + 0.02 * sin(time);
+        float s = (1.0 + 0.04 * bass_s + 0.02 * sin(time)) * p0.x;
         float2 drift = float2(sin(time * 0.7), cos(time * 0.5)) * 0.02;
         float2 c = (uv - 0.5 + drift) / s;
         c.y /= aspect;                             // the square cover fills the screen width
@@ -119,7 +122,7 @@ float4 ps_cover(float4 pos : SV_Position) : SV_Target
         col = lerp(c_bg.rgb, c_shadow.rgb, (uv.x + uv.y) * 0.5);
     }
     float v = length((uv - 0.5) * float2(res.x / max(res.x, res.y), res.y / max(res.x, res.y))) / 0.7 * 2.0;
-    col *= 1.0 - (170.0 / 255.0) * saturate((v - 0.5) / 0.5);
+    col *= 1.0 - saturate((170.0 / 255.0) * p0.y) * saturate((v - 0.5) / 0.5);
     return float4(col, 1);
 }
 
@@ -136,7 +139,7 @@ float4 ps_spectrum(float4 pos : SV_Position) : SV_Target
     float2 c = res * 0.5;
     float2 d = pos.xy - c;
     float r = length(d);
-    float R = min(res.x, res.y) * 0.15;
+    float R = min(res.x, res.y) * 0.15 * p0.x;
     float3 col = c_bg.rgb;
     // glow
     float g = saturate(1.0 - r / (R * (3.0 + bass)));
@@ -152,7 +155,7 @@ float4 ps_spectrum(float4 pos : SV_Position) : SV_Target
     if (k >= BARS / 4.0) k = BARS / 2.0 - 1.0 - k;
     float v = band(k / (BARS / 4.0 - 1.0) * 15.0);
     float r0 = R * (1.08 + 0.06 * pulse);
-    float len = 6.0 + v * R * 1.1;
+    float len = 6.0 + v * R * 1.1 * p0.y;
     float across = abs(frac(slot) - 0.5) * (2.0 * PI * r / BARS);  // distance from bar centre line (px)
     float bw = max(1.5, 2.0 * PI * r0 / BARS * 0.55) * 0.5;
     float aa = 1.0;
@@ -195,7 +198,7 @@ float4 ps_starfield(float4 pos : SV_Position) : SV_Target
         float2 cell = floor(g);
         float2 f = frac(g) - 0.5;
         float h = hash2(cell + L * 3.1);
-        if (h < 0.55) continue;
+        if (h < 1.0 - 0.45 * p0.x) continue;
         float2 star = (float2(hash2(cell + 1.7), hash2(cell + 9.2)) - 0.5) * 0.7;
         float2 dv = f - star;
         // stretch along the radial direction when flying fast
@@ -203,7 +206,7 @@ float4 ps_starfield(float4 pos : SV_Position) : SV_Target
         float along = dot(dv, radial), side = dot(dv, float2(-radial.y, radial.x));
         float stretch = 1.0 + speed * 25.0 * depth;
         float dist = length(float2(along / stretch, side));
-        float size = lerp(0.015, 0.06, depth);
+        float size = lerp(0.015, 0.06, depth) * p0.y;
         float b = (1.0 - smoothstep(size * 0.4, size, dist)) * fade;
         float3 sc = h > 0.85 ? c_accent.rgb : c_high.rgb;
         col += sc * b;
@@ -217,9 +220,10 @@ float4 ps_aurora(float4 pos : SV_Position) : SV_Target
     float2 uv = float2(pos.x / res.x, 1.0 - pos.y / res.y);
     float2 p = uv; p.x *= res.x / res.y;
     float3 col = c_bg.rgb * (0.6 + 0.6 * uv.y);
-    [unroll] for (int i = 0; i < 3; i++)
+    [loop] for (int i = 0; i < 3; i++)
     {
         float fi = i;
+        if (fi >= p0.x) break;
         float t = time * (0.05 + 0.03 * fi);
         float x = p.x * (1.0 + 0.4 * fi) + t + fi * 3.1;
         float curtain = fbm(float2(x, t * 0.5 + fi * 7.0));
@@ -230,7 +234,7 @@ float4 ps_aurora(float4 pos : SV_Position) : SV_Target
         float upper = smoothstep(-0.2, 0.3, d);
         float3 c = lerp(c_main.rgb, c_accent.rgb, saturate(uv.y * 1.2 + 0.3 * sin(fi + t)));
         c = lerp(c, c_high.rgb, 0.2 * pulse);
-        col += c * bandv * rays * (0.35 + 0.45 * mid_s + 0.2 * pulse) * (1.0 - 0.6 * upper);
+        col += c * bandv * rays * (0.35 + 0.45 * mid_s + 0.2 * pulse) * (1.0 - 0.6 * upper) * p0.y;
     }
     col *= 1.0 - 0.35 * length(uv - 0.5);
     return float4(col, 1);
@@ -241,14 +245,15 @@ float4 ps_nebula(float4 pos : SV_Position) : SV_Target
 {
     float2 uv = float2(pos.x / res.x, 1.0 - pos.y / res.y);
     float2 p = uv - 0.5; p.x *= res.x / res.y;
+    p *= p0.x;                                     // zoom
     float t = time * 0.06;
     float2 q = float2(fbm(p * 2.0 + t), fbm(p * 2.0 + float2(5.2, 1.3) - t));
-    float2 r = float2(fbm(p * 2.0 + 4.0 * q + float2(1.7, 9.2) + t * 1.5), fbm(p * 2.0 + 4.0 * q + float2(8.3, 2.8) - t));
+    float2 r = float2(fbm(p * 2.0 + 4.0 * p0.y * q + float2(1.7, 9.2) + t * 1.5), fbm(p * 2.0 + 4.0 * p0.y * q + float2(8.3, 2.8) - t));
     float f = fbm(p * 2.0 + (3.0 + 0.8 * bass_s) * r);   // was 3 + 2.5 * bass: too jumpy
     float3 col = lerp(c_bg.rgb, c_main.rgb, saturate(f * f * 2.2));
     col = lerp(col, c_accent.rgb, saturate(length(q) * 0.55 * (0.7 + 0.4 * mid_s)));
     col = lerp(col, c_high.rgb, saturate(r.x * r.x * 0.5 * (0.3 + 0.4 * mid_s + 0.15 * pulse)));
-    col *= 0.7 + 0.5 * f + 0.08 * pulse;
+    col *= (0.7 + 0.5 * f + 0.08 * pulse) * p0.z;
     col *= 1.0 - 0.45 * length(uv - 0.5);
     return float4(col, 1);
 }

@@ -36,6 +36,32 @@ struct Globals {
     spec: [[f32; 4]; 16],
     blobs: [[f32; 4]; 6],
     extra: [f32; 4],
+    params: [[f32; 4]; 2],
+}
+
+/// Per-effect settings in config.json "effects": (name, default, min, max), sent to the shader in this
+/// order (p0.xyzw, p1.xyzw). Every effect also takes "speed" (animation speed, with general.speed).
+pub const EFFECT_PARAMS: [(&str, &[(&str, f32, f32, f32)]); 7] = [
+    ("ribbon", &[("count", 15.0, 3.0, 15.0), ("amplitude", 1.0, 0.2, 2.0), ("width", 1.0, 0.3, 2.0)]),
+    ("lava", &[("size", 1.0, 0.4, 2.0), ("glow", 1.0, 0.3, 2.0)]),
+    ("cover", &[("zoom", 1.0, 1.0, 2.0), ("vignette", 1.0, 0.0, 2.0)]),
+    ("spectrum", &[("radius", 1.0, 0.5, 2.0), ("bars", 1.0, 0.3, 2.0)]),
+    ("starfield", &[("density", 1.0, 0.3, 2.0), ("size", 1.0, 0.5, 2.0)]),
+    ("aurora", &[("bands", 3.0, 1.0, 3.0), ("brightness", 1.0, 0.3, 2.0)]),
+    ("nebula", &[("zoom", 1.0, 0.4, 3.0), ("swirl", 1.0, 0.2, 2.0), ("brightness", 1.0, 0.4, 1.6)]),
+];
+
+/// Shader parameters and animation speed of an effect, from the config (clamped, defaults when missing).
+pub fn effect_params(cfg: &crate::config::Config, key: &str) -> ([f32; 8], f32) {
+    let user = cfg.effects.get(key);
+    let mut out = [1.0f32; 8];
+    if let Some((_, list)) = EFFECT_PARAMS.iter().find(|(k, _)| *k == key) {
+        for (i, (name, def, lo, hi)) in list.iter().enumerate().take(8) {
+            out[i] = user.and_then(|m| m.get(*name)).copied().unwrap_or(*def).clamp(*lo, *hi);
+        }
+    }
+    let speed = user.and_then(|m| m.get("speed")).copied().unwrap_or(1.0).clamp(0.1, 4.0) * cfg.general.speed.clamp(0.1, 4.0);
+    (out, speed)
 }
 
 type D3DCompileFn = unsafe extern "system" fn(
@@ -242,6 +268,9 @@ impl Gpu {
         }
     }
 
+    /// Effect on screen (a newly chosen one may still be compiling).
+    pub fn current_effect(&self) -> String { self.ps.as_ref().map(|(k, _)| k.clone()).unwrap_or_default() }
+
     pub fn swap_effect(&mut self) {
         if let Some(n) = self.next_ps.take() { self.ps = Some(n); }
     }
@@ -346,7 +375,7 @@ impl Gpu {
 
     #[allow(clippy::too_many_arguments)]
     pub fn render(&mut self, s: &mut Surface, st: &EffectState, audio: &AudioState, intensity: f32, pal: &Palette,
-                  lyrics: Option<LyricsFrame>, dt: f32) {
+                  params: [f32; 8], lyrics: Option<LyricsFrame>, dt: f32) {
         let Some((_, ps)) = self.ps.clone() else { return };
         // Full-resolution back buffer while lyrics are on screen (crisp text), effect resolution otherwise.
         let want_full = lyrics.as_ref().map_or(false, |l| !l.lines.is_empty()) || s.lyrics.visible();
@@ -364,7 +393,9 @@ impl Gpu {
             bass_s: (audio.bass_s * k).min(1.0), mid_s: (audio.mid_s * k).min(1.0), pulse: (audio.pulse() * k).min(1.0), beat: (audio.beat * k).min(1.0),
             energy: audio.energy, mood: audio.mood(), cover_ok: if self.cover.is_some() { 1.0 } else { 0.0 }, angle: st.angle,
             c_bg: rgba(pal.bg), c_main: rgba(pal.main), c_accent: rgba(pal.accent), c_high: rgba(pal.highlight), c_shadow: rgba(pal.shadow),
-            extra: [st.cover_angle, st.star_z, st.star_speed, 0.0], ..Default::default()
+            extra: [st.cover_angle, st.star_z, st.star_speed, 0.0],
+            params: [[params[0], params[1], params[2], params[3]], [params[4], params[5], params[6], params[7]]],
+            ..Default::default()
         };
         for i in 0..N_BANDS { g.spec[i][0] = (audio.spectrum[i] * k).min(1.0); }
         for (i, b) in st.blobs.iter().enumerate().take(6) { g.blobs[i] = [b[0], b[1], b[2], 0.0]; }
