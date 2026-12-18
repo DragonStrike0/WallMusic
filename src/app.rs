@@ -53,6 +53,11 @@ struct App {
     screens: Vec<Screen>,
     island: Island,
     menu_pending: bool,
+    power: crate::power::Source,
+    /// An app from power.pause_when is in front (or running): no wallpaper frames, island hidden.
+    paused: bool,
+    /// Last app seen in front that is not WallMusic or the shell (for "pause for this app").
+    last_app: Option<String>,
     cfg_mtime: Option<std::time::SystemTime>,
     audio_rx: audio::Shared,
     astate: AudioState,
@@ -316,6 +321,17 @@ impl App {
             add(m, 410, "Paroles", self.cfg.lyrics.enabled);
             add(m, 411, "Paroles sur le fond d'écran", self.cfg.lyrics.on_wallpaper);
             sep();
+            let label = match self.power {
+                crate::power::Source::Mains => "Économie sur batterie".to_string(),
+                crate::power::Source::Battery => format!("Économie sur batterie (active : {} i/s)", self.target_fps()),
+                crate::power::Source::Saver => "Économie sur batterie (économiseur Windows : 15 i/s)".to_string(),
+            };
+            add(m, 450, &label, self.cfg.power.battery_saver);
+            if let Some(app) = &self.last_app {
+                let on = self.cfg.power.pause_when.iter().any(|e| e.eq_ignore_ascii_case(app));
+                add(m, 451, &format!("Pause quand « {app} » est au premier plan"), on);
+            }
+            sep();
             add(m, 430, "Démarrer avec Windows", crate::autostart::is_enabled());
             add(m, 440, "Recharger la config", false);
             add(m, 441, "Éditer la config", false);
@@ -332,6 +348,13 @@ impl App {
             250..=259 if id - 250 < SPEEDS.len() => { self.cfg.general.speed = SPEEDS[id - 250].1; self.save_cfg(); }
             200..=249 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.save_cfg(); }
             300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.save_cfg(); }
+            450 => { self.cfg.power.battery_saver = !self.cfg.power.battery_saver; self.save_cfg(); }
+            451 => if let Some(app) = self.last_app.clone() {
+                let l = &mut self.cfg.power.pause_when;
+                if let Some(i) = l.iter().position(|e| e.eq_ignore_ascii_case(&app)) { l.remove(i); } else { l.push(app); }
+                self.save_cfg();
+                self.check_power();
+            },
             600..=609 if id - 600 < ISLAND_POS.len() => {
                 self.cfg.island.position = ISLAND_POS[id - 600].0.into();
                 self.save_cfg();
@@ -413,8 +436,43 @@ impl App {
         }
     }
 
+    /// Power source and "pause for these apps", every 2 s.
+    fn check_power(&mut self) {
+        let src = crate::power::source();
+        if src != self.power { crate::info!("Alimentation : {src:?}"); self.power = src; }
+        let fg = crate::power::foreground_exe();
+        if let Some(e) = &fg {
+            if !matches!(e.as_str(), "wallmusic.exe" | "explorer.exe" | "searchhost.exe" | "shellexperiencehost.exe" | "startmenuexperiencehost.exe") {
+                self.last_app = Some(e.clone());
+            }
+        }
+        let list: Vec<String> = self.cfg.power.pause_when.iter().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+        let paused = !list.is_empty() && if self.cfg.power.pause_mode == "running" {
+            let run = crate::power::running_exes();
+            list.iter().any(|e| run.contains(e))
+        } else {
+            fg.map_or(false, |e| list.contains(&e))
+        };
+        if paused != self.paused {
+            self.paused = paused;
+            crate::info!("{}", if paused { "Pause : une application de power.pause_when est active" } else { "Reprise du fond animé" });
+        }
+    }
+
+    /// Frame rate after the power settings.
+    fn target_fps(&self) -> f32 {
+        let fps = self.cfg.general.fps.clamp(5, 144) as f32;
+        if !self.cfg.power.battery_saver { return fps; }
+        match self.power {
+            crate::power::Source::Mains => fps,
+            crate::power::Source::Battery => fps.min(self.cfg.power.battery_fps.clamp(5, 144) as f32),
+            crate::power::Source::Saver => fps.min(15.0),
+        }
+    }
+
     fn watchdog(&mut self) {
         self.island.watchdog();
+        self.check_power();
         // config.json edited by hand: apply it without restarting
         let m = Config::mtime();
         if m.is_some() && m != self.cfg_mtime {
@@ -521,7 +579,7 @@ impl App {
         // island (fast while it animates, slow at rest)
         if now >= self.next_card {
             let isl = &mut self.island;
-            isl.enabled = self.cfg.card.visible;
+            isl.enabled = self.cfg.card.visible && !self.paused;
             isl.playing = snap.playing;
             isl.dur = snap.dur;
             isl.pos = snap.position();
@@ -542,7 +600,7 @@ impl App {
 
         // wallpaper frame
         if now >= self.next_frame {
-            let fps = self.cfg.general.fps.clamp(5, 144) as f32;
+            let fps = self.target_fps();
             let own: Vec<HWND> = std::iter::once(self.island.hwnd).collect();
             let idle = !snap.playing && !self.astate.active();
             let k = 1.0 - (-dt / 0.6).exp();
@@ -553,7 +611,7 @@ impl App {
             let cur_idx = lyrics::index(&self.lyr.1, pos);
             let mut drawn = false;
             let fdt = 1.0 / fps;
-            for s in &mut self.screens {
+            for s in self.screens.iter_mut().filter(|_| !self.paused) {
                 if desktop::foreground_covers(&s.rect, &own) { continue; } // hidden: don't draw at all
                 let aspect = s.surf.w as f32 / s.surf.h as f32;
                 s.fx.update(&key, fdt.max(dt) * speed, &self.astate, aspect);
@@ -631,7 +689,7 @@ pub fn run() {
 
         let now = Instant::now();
         let mut app = App {
-            cfg, gpu, screens: Vec::new(), island, menu_pending: false, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
+            cfg, gpu, screens: Vec::new(), island, menu_pending: false, power: crate::power::source(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
             lyr_slot: Arc::new(Mutex::new(None)), lyr: (0, Vec::new()), lyr_due: None,
             pal: Palette::default(), pal_target: Palette::default(), cover_pal: None, track_seen: 0, last_playing: now, pending: None,
             tray, waiting_desktop: 0, rebuild_at: None, last: now, next_frame: now, next_card: now,

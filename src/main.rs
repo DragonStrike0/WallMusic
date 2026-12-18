@@ -12,6 +12,7 @@ mod log;
 mod lyrics;
 mod lyrics_view;
 mod media;
+mod power;
 mod render;
 
 fn main() {
