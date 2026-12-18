@@ -11,6 +11,9 @@ use windows::Win32::System::Com::*;
 pub const N_BANDS: usize = 16;
 const CHUNK: usize = 1024;
 const FFT_SIZE: usize = 2048;
+/// Oscilloscope: 128 points (as 32 x 4 so the arrays keep Default).
+pub const WAVE_N: usize = 128;
+const WAVE_SPAN: usize = 768;
 
 /// Latest analysis, written by the capture thread.
 #[derive(Clone, Copy, Default)]
@@ -20,6 +23,8 @@ pub struct Analysis {
     pub mid: f32,
     pub treble: f32,
     pub spectrum: [f32; N_BANDS],
+    /// Latest waveform, triggered on a rising zero crossing so it stands still, about -1..1.
+    pub wave: [[f32; 4]; 32],
     pub beat_count: u64,
     pub bpm: f32,
     pub at: Option<Instant>,
@@ -134,6 +139,7 @@ struct Analyzer {
     last_beat: f32,
     bpm: f32,
     n: u64,
+    wave_peak: f32,
 }
 
 const PEAK_FLOOR: [f32; 4] = [1e-4, 0.02, 0.01, 0.002]; // level, bass, mid, treble (low: captured after the Windows volume)
@@ -155,7 +161,7 @@ impl Analyzer {
             rate, fft: Fft::new(FFT_SIZE), buf: vec![0.0; FFT_SIZE], spec: vec![0.0; FFT_SIZE / 2 + 1],
             log_prev: vec![0.0; FFT_SIZE / 2 + 1], peaks: [1e-3; 4], spec_peaks: [1e-3; N_BANDS], band_idx,
             bass_hist: VecDeque::with_capacity(44), flux: VecDeque::with_capacity(400), audio_t: 0.0,
-            last_beat: -1.0, bpm: 0.0, n: 0,
+            last_beat: -1.0, bpm: 0.0, n: 0, wave_peak: 1e-3,
         }
     }
 
@@ -224,7 +230,31 @@ impl Analyzer {
             self.bpm = estimate_tempo(self.flux.make_contiguous(), fps);
         }
 
-        (Analysis { level: out[0], bass: out[1], mid: out[2], treble: out[3], spectrum, beat_count: 0, bpm: self.bpm, at: None }, beat)
+        let wave = self.waveform();
+        (Analysis { level: out[0], bass: out[1], mid: out[2], treble: out[3], spectrum, wave, beat_count: 0, bpm: self.bpm, at: None }, beat)
+    }
+
+    /// WAVE_SPAN recent samples starting at the steepest rising zero crossing, averaged down to WAVE_N points.
+    fn waveform(&mut self) -> [[f32; 4]; 32] {
+        let b = &self.buf;
+        let end = FFT_SIZE - WAVE_SPAN;
+        let mut start = end;
+        let mut best = 0.0;
+        for i in (end.saturating_sub(700)).max(1)..end {
+            if b[i - 1] < 0.0 && b[i] >= 0.0 && b[i] - b[i - 1] > best { best = b[i] - b[i - 1]; start = i; }
+        }
+        let step = WAVE_SPAN / WAVE_N;
+        let mut pts = [0.0f32; WAVE_N];
+        let mut mx = 0.0f32;
+        for (k, p) in pts.iter_mut().enumerate() {
+            let s = &b[start + k * step..start + (k + 1) * step];
+            *p = s.iter().sum::<f32>() / step as f32;
+            mx = mx.max(p.abs());
+        }
+        self.wave_peak = mx.max(self.wave_peak * 0.99).max(1e-3);
+        let mut out = [[0.0f32; 4]; 32];
+        for (k, p) in pts.iter().enumerate() { out[k / 4][k % 4] = p / self.wave_peak * 0.9; }
+        out
     }
 }
 
@@ -264,6 +294,7 @@ pub struct AudioState {
     pub energy: f32,
     pub bpm: f32,
     pub spectrum: [f32; N_BANDS],
+    pub wave: [[f32; 4]; 32],
     beats_seen: u64,
     anchor: Option<Instant>,
     anchor_set: Option<Instant>,
@@ -288,6 +319,8 @@ impl AudioState {
         for i in 0..N_BANDS {
             approach(&mut self.spectrum[i], t.spectrum[i], dt, 0.03, 0.15);
         }
+        let k = 1.0 - (-dt / 0.03).exp();
+        for i in 0..32 { for j in 0..4 { self.wave[i][j] += (t.wave[i][j] - self.wave[i][j]) * k; } }
         self.bpm = if fresh { a.bpm } else { 0.0 };
         if a.beat_count != self.beats_seen {
             self.beats_seen = a.beat_count;

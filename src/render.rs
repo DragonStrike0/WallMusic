@@ -15,7 +15,7 @@ use windows::Win32::System::LibraryLoader::*;
 
 const HLSL: &str = include_str!("shaders/effects.hlsl");
 
-pub const EFFECTS: [(&str, &str); 7] = [
+pub const EFFECTS: [(&str, &str); 10] = [
     ("ribbon", "Rubans"),
     ("lava", "Lave"),
     ("cover", "Pochette floutée"),
@@ -23,6 +23,9 @@ pub const EFFECTS: [(&str, &str); 7] = [
     ("starfield", "Champ d'étoiles"),
     ("aurora", "Aurore boréale"),
     ("nebula", "Nébuleuse liquide"),
+    ("waves", "Ondes (au beat)"),
+    ("synthwave", "Synthwave (au tempo)"),
+    ("scope", "Oscilloscope néon"),
 ];
 
 #[repr(C)]
@@ -37,11 +40,12 @@ struct Globals {
     blobs: [[f32; 4]; 6],
     extra: [f32; 4],
     params: [[f32; 4]; 2],
+    wave: [[[f32; 4]; 32]; 4], // 128 x float4, .x used
 }
 
 /// Per-effect settings in config.json "effects": (name, default, min, max), sent to the shader in this
 /// order (p0.xyzw, p1.xyzw). Every effect also takes "speed" (animation speed, with general.speed).
-pub const EFFECT_PARAMS: [(&str, &[(&str, f32, f32, f32)]); 7] = [
+pub const EFFECT_PARAMS: [(&str, &[(&str, f32, f32, f32)]); 10] = [
     ("ribbon", &[("count", 15.0, 3.0, 15.0), ("amplitude", 1.0, 0.2, 2.0), ("width", 1.0, 0.3, 2.0)]),
     ("lava", &[("size", 1.0, 0.4, 2.0), ("glow", 1.0, 0.3, 2.0)]),
     ("cover", &[("zoom", 1.0, 1.0, 2.0), ("vignette", 1.0, 0.0, 2.0)]),
@@ -49,6 +53,9 @@ pub const EFFECT_PARAMS: [(&str, &[(&str, f32, f32, f32)]); 7] = [
     ("starfield", &[("density", 1.0, 0.3, 2.0), ("size", 1.0, 0.5, 2.0)]),
     ("aurora", &[("bands", 3.0, 1.0, 3.0), ("brightness", 1.0, 0.3, 2.0)]),
     ("nebula", &[("zoom", 1.0, 0.4, 3.0), ("swirl", 1.0, 0.2, 2.0), ("brightness", 1.0, 0.4, 1.6)]),
+    ("waves", &[("thickness", 1.0, 0.3, 3.0), ("orb", 1.0, 0.0, 2.0)]),
+    ("synthwave", &[("sun", 1.0, 0.4, 1.6), ("grid", 1.0, 0.3, 2.0)]),
+    ("scope", &[("thickness", 1.0, 0.3, 3.0), ("height", 1.0, 0.3, 1.6)]),
 ];
 
 /// Shader parameters and animation speed of an effect, from the config (clamped, defaults when missing).
@@ -169,7 +176,12 @@ pub struct EffectState {
     pub star_z: f32,
     pub star_speed: f32,
     blobs: Vec<[f32; 5]>, // x, y, r, dx, dy (reference px)
+    rings: Vec<[f32; 2]>, // waves: age (s), strength
+    last_pulse: f32,
+    idle_ring: f32,
 }
+
+const RING_LIFE: f32 = 3.2;
 
 fn rgba(c: [f32; 3]) -> [f32; 4] { [c[0], c[1], c[2], 1.0] }
 
@@ -399,6 +411,12 @@ impl Gpu {
         };
         for i in 0..N_BANDS { g.spec[i][0] = (audio.spectrum[i] * k).min(1.0); }
         for (i, b) in st.blobs.iter().enumerate().take(6) { g.blobs[i] = [b[0], b[1], b[2], 0.0]; }
+        // waves: ring radius (reference px), alpha
+        for (i, r) in st.rings.iter().enumerate().take(6) {
+            let life = (1.0 - r[0] / RING_LIFE).max(0.0);
+            g.blobs[i] = [r[0] * 420.0 + 40.0 * r[0].sqrt(), r[1] * life.powf(1.3), 0.0, 0.0];
+        }
+        for i in 0..crate::audio::WAVE_N { g.wave[i / 32][i % 32][0] = audio.wave[i / 4][i % 4]; }
         unsafe {
             let c = self.ctx.clone();
             c.UpdateSubresource(&self.cb, 0, None, &g as *const _ as _, 0, 0);
@@ -493,6 +511,27 @@ impl EffectState {
                 let target = (0.003 * mood + 0.012 * a.bass + 0.03 * a.beat) * 50.0 * 0.12;
                 self.star_speed += (target - self.star_speed) * (1.0 - (-dt / 0.13).exp());
                 self.star_z = (self.star_z + dt * self.star_speed) % 1.0;
+            }
+            "waves" => {
+                // a ring on each beat (tempo-locked pulse), a slow one now and then when it's quiet
+                let p = a.pulse();
+                self.idle_ring += dt;
+                let hit = p - self.last_pulse > 0.35;
+                if hit || self.idle_ring > if a.active() { 2.6 } else { 1.5 } {
+                    let strength = if hit { 0.6 + 0.4 * a.bass.max(p) } else { 0.5 };
+                    if self.rings.len() >= 6 { self.rings.remove(0); }
+                    self.rings.push([0.0, strength]);
+                    self.idle_ring = 0.0;
+                }
+                self.last_pulse = p;
+                for r in &mut self.rings { r[0] += dt; }
+                self.rings.retain(|r| r[0] < RING_LIFE);
+            }
+            "scope" => self.time += dt,
+            "synthwave" => {
+                // the grid scrolls on the tempo when it is known
+                let beat = if a.bpm > 0.0 { a.bpm / 120.0 } else { 0.8 };
+                self.time += dt * beat * (0.7 + 0.6 * a.bass_s);
             }
             "lava" => {
                 let (w, h) = (1080.0 * aspect, 1080.0);

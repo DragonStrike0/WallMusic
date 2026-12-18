@@ -10,6 +10,7 @@ cbuffer Globals : register(b0)
     float4 blobs[6];                                   // lava: x, y, radius (reference px, height = 1080)
     float4 extra;                                      // x: cover angle, y: star depth
     float4 p0;       float4 p1;                        // per-effect settings (render::EFFECT_PARAMS)
+    float4 wave[128];                                  // .x: oscilloscope waveform, about -1..1
 };
 
 Texture2D tex_cover : register(t0);   // sharp cover (spectrum)
@@ -255,6 +256,111 @@ float4 ps_nebula(float4 pos : SV_Position) : SV_Target
     col = lerp(col, c_high.rgb, saturate(r.x * r.x * 0.5 * (0.3 + 0.4 * mid_s + 0.15 * pulse)));
     col *= (0.7 + 0.5 * f + 0.08 * pulse) * p0.z;
     col *= 1.0 - 0.45 * length(uv - 0.5);
+    return float4(col, 1);
+}
+
+// ---------------------------------------------------------------- Ondes (a ring on each beat)
+float4 ps_waves(float4 pos : SV_Position) : SV_Target
+{
+    float2 q = (pos.xy - res * 0.5) / res.y * 1080.0;   // centred, reference px
+    float r = length(q);
+    float2 dir = q / max(r, 1e-3);
+    float3 col = lerp(c_main.rgb * 0.35, c_bg.rgb, saturate(r / 900.0));
+    // central orb breathing with the bass
+    float R0 = (60.0 + 45.0 * bass_s + 15.0 * pulse) * p0.y;
+    col = over(col, c_main.rgb, saturate(1.0 - r / max(R0 * 3.5, 1.0)) * 0.5);
+    col = over(col, c_high.rgb, (1.0 - smoothstep(R0 - 1.5, R0 + 1.5, r)) * 0.9 * step(0.01, p0.y));
+    [unroll] for (int i = 0; i < 6; i++)
+    {
+        float a = blobs[i].y;
+        if (a <= 0.002) continue;
+        // slightly liquid edge
+        float rr = blobs[i].x + 14.0 * (noise(dir * 2.5 + float2(i * 7.1, blobs[i].x * 0.004)) - 0.5);
+        float w = (2.5 + blobs[i].x * 0.012) * p0.x;
+        float d = abs(r - rr);
+        float core = exp(-d * d / (w * w));
+        float halo = exp(-d / (w * 7.0));
+        col += lerp(c_accent.rgb, c_high.rgb, core * 0.6) * a * (core + 0.3 * halo);
+    }
+    col *= 1.0 - 0.45 * saturate(r / 1500.0);
+    return float4(col, 1);
+}
+
+// ---------------------------------------------------------------- Synthwave (grid on the tempo)
+float4 ps_synthwave(float4 pos : SV_Position) : SV_Target
+{
+    float2 uv = pos.xy / res;
+    float aspect = res.x / res.y;
+    const float hz = 0.6;                          // horizon
+    // floor grid (computed everywhere: derivatives must stay out of branches)
+    float y = max(uv.y - hz, 1e-3);
+    float z = 0.11 / y;                            // depth
+    float2 g = float2((uv.x - 0.5) * aspect * z * 2.2, z + time * 1.1);
+    float2 f = 0.5 - abs(frac(g) - 0.5);           // distance to the nearest line, in cells
+    float2 fw = fwidth(g) * 1.2;
+    float2 l = 1.0 - smoothstep(fw * 0.5, fw * 1.6, f);
+    float fade = saturate(1.0 - z / 9.0);
+    float3 ground = c_shadow.rgb * 0.15 + c_main.rgb * 0.06;
+    ground += lerp(c_accent.rgb, c_high.rgb, 0.35 * pulse) * max(l.x, l.y) * fade * (0.7 + 0.6 * pulse) * p0.y;
+    ground += c_accent.rgb * exp(-(uv.y - hz) * 30.0) * 0.45;
+
+    // sky + striped sun + mountains
+    float t = saturate(uv.y / hz);
+    float3 sky = lerp(c_bg.rgb * 0.6, lerp(c_main.rgb, c_accent.rgb, 0.55), t * t);
+    float2 sc = float2(0.5, hz - 0.16 * p0.x);
+    float SR = 0.21 * p0.x * (1.0 + 0.04 * pulse);
+    float rs = length((uv - sc) * float2(aspect, 1.0));
+    float sy = (uv.y - (sc.y - SR)) / (2.0 * SR); // 0 at the top of the sun, 1 at the bottom
+    float stripe = 1.0;
+    if (sy > 0.45) { float k = frac(sy * 11.0 - time * 0.4); stripe = step((sy - 0.45) * 0.85, k); }
+    float3 sun = lerp(c_high.rgb, c_accent.rgb, saturate(sy * 1.1));
+    sky += c_accent.rgb * exp(-max(rs - SR, 0.0) * 7.0) * (0.3 + 0.35 * bass_s);
+    sky = lerp(sky, sun, (1.0 - smoothstep(SR - 0.0015, SR + 0.0015, rs)) * stripe);
+    float ridge = hz - (0.025 + 0.07 * fbm(float2(uv.x * aspect * 2.5, 3.7)) * (0.6 + 0.4 * abs(uv.x - 0.5) * 2.0));
+    sky = lerp(sky, c_bg.rgb * 0.35, smoothstep(ridge - 0.001, ridge + 0.001, uv.y) * 0.95);
+
+    float3 col = uv.y < hz ? sky : ground;
+    col += c_accent.rgb * exp(-abs(uv.y - hz) * 220.0) * 0.9; // horizon line
+    return float4(col, 1);
+}
+
+// ---------------------------------------------------------------- Oscilloscope néon
+float wave_at(float x)
+{
+    float fi = saturate(x) * 127.0;
+    int i = (int)floor(fi);
+    float f = fi - i;
+    f = f * f * (3.0 - 2.0 * f);
+    float v = lerp(wave[i].x, wave[min(i + 1, 127)].x, f);
+    // a calm idle ripple when nothing plays
+    return v + (1.0 - saturate(level * 25.0)) * 0.07 * sin(x * 14.0 + time * 1.6) * sin(x * 3.1 - time * 0.7);
+}
+
+float4 ps_scope(float4 pos : SV_Position) : SV_Target
+{
+    float2 uv = pos.xy / res;
+    float3 col = c_bg.rgb * 0.6;
+    // faint measuring grid
+    float2 gq = (pos.xy - res * 0.5) / res.y * 10.0;
+    float2 gf = 0.5 - abs(frac(gq) - 0.5);
+    col += c_main.rgb * 0.07 * (1.0 - smoothstep(0.0, 0.02, min(gf.x, gf.y)));
+    float H = 0.3 * p0.y;
+    float e = 1.0 / 127.0;
+    float x = uv.x * 0.9 + 0.05;                   // hide the ends
+    float wv = wave_at(x);
+    float sl = -H * res.y * (wave_at(x + e) - wave_at(x - e)) / (2.0 * e) / (res.x / 0.9);
+    float Y = res.y * (0.5 - wv * H);
+    float d = abs(pos.y - Y) / sqrt(1.0 + sl * sl);
+    float th = (1.5 + 2.5 * bass) * p0.x * res.y / 1080.0;
+    float core = 1.0 - smoothstep(th, th + 1.2, d);
+    float glow = exp(-d / (th * 7.0 + 1.0)) * (0.45 + 0.7 * level);
+    col += c_accent.rgb * glow + lerp(c_accent.rgb, c_high.rgb, 0.75) * core;
+    // mirrored ghost
+    float Y2 = res.y * (0.5 + wv * H * 0.55);
+    float d2 = abs(pos.y - Y2) / sqrt(1.0 + sl * sl * 0.3);
+    col += c_main.rgb * exp(-d2 / (th * 5.0 + 1.0)) * 0.3;
+    col *= 1.0 - 0.5 * length(uv - 0.5);
+    col *= 0.95 + 0.05 * sin(pos.y * PI);         // scanlines
     return float4(col, 1);
 }
 
