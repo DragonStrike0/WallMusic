@@ -1,5 +1,7 @@
-//! config.json next to the exe. Same layout as the Python version (unknown keys are ignored).
+//! config.json next to the exe. Missing keys take their default, unknown keys are ignored,
+//! and the file is reloaded automatically when it changes.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -10,12 +12,77 @@ pub struct General {
     pub intensity: f32,
     pub fps: u32,
     pub render_scale: serde_json::Value, // "auto" or 0.25..1.0
+    /// Animation speed of every effect (multiplies the effect's own "speed")
+    pub speed: f32,
 }
 impl Default for General {
     fn default() -> Self {
         Self { active_effect: "ribbon".into(), wallpaper_mode: "desktop".into(), intensity: 1.0, fps: 30,
-               render_scale: serde_json::Value::String("auto".into()) }
+               render_scale: serde_json::Value::String("auto".into()), speed: 1.0 }
     }
+}
+
+/// Colours: from the cover, one fixed colour, or a preset palette; then saturation / brightness.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct Theme {
+    pub mode: String,   // "cover" | "fixed" | "preset"
+    pub color: String,  // "#RRGGBB" for "fixed"
+    pub preset: String, // see image::PRESETS
+    pub saturation: f32,
+    pub brightness: f32,
+}
+impl Default for Theme {
+    fn default() -> Self {
+        Self { mode: "cover".into(), color: "#4f78c8".into(), preset: "neon".into(), saturation: 1.0, brightness: 1.0 }
+    }
+}
+
+/// The music island at the screen edge.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct IslandCfg {
+    pub position: String, // "top" | "top-left" | "top-right" | "bottom"
+    pub screen: String,   // "primary" | "mouse"
+    pub scale: f32,
+    pub opacity: f32,
+    pub open_delay_ms: u32,
+    pub show_lyrics: bool,
+    pub show_times: bool,
+    pub show_volume: bool,
+    pub pop_on_track: bool,
+    pub pop_on_volume: bool,
+}
+impl Default for IslandCfg {
+    fn default() -> Self {
+        Self { position: "top".into(), screen: "primary".into(), scale: 1.0, opacity: 1.0, open_delay_ms: 150,
+               show_lyrics: true, show_times: true, show_volume: true, pop_on_track: true, pop_on_volume: true }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Power {
+    /// Lower the frame rate on battery (15 fps with the Windows battery saver)
+    pub battery_saver: bool,
+    pub battery_fps: u32,
+    /// Executable names (e.g. "obs64.exe") that pause the wallpaper and hide the island
+    pub pause_when: Vec<String>,
+    pub pause_mode: String, // "foreground" | "running"
+}
+impl Default for Power {
+    fn default() -> Self { Self { battery_saver: true, battery_fps: 30, pause_when: Vec::new(), pause_mode: "foreground".into() } }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Updates {
+    pub enabled: bool,
+    /// GitHub repository "owner/name" whose releases hold WallMusic.exe
+    pub repo: String,
+}
+impl Default for Updates {
+    fn default() -> Self { Self { enabled: true, repo: String::new() } }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -67,6 +134,12 @@ pub struct Config {
     pub card: Card,
     pub lyrics: Lyrics,
     pub text: Text,
+    pub theme: Theme,
+    pub island: IslandCfg,
+    /// Per-effect settings, e.g. "ribbon": { "count": 15, "speed": 1.2 } (see render::EFFECT_PARAMS)
+    pub effects: BTreeMap<String, BTreeMap<String, f32>>,
+    pub power: Power,
+    pub updates: Updates,
 }
 
 pub fn exe_dir() -> PathBuf {
@@ -85,6 +158,9 @@ impl Config {
             Err(_) => { let c = Config::default(); c.save(); c }
         }
     }
+
+    /// Last modification time of config.json (to notice edits made by hand).
+    pub fn mtime() -> Option<std::time::SystemTime> { std::fs::metadata(path()).and_then(|m| m.modified()).ok() }
 
     pub fn save(&self) {
         if let Ok(s) = serde_json::to_string_pretty(self) {

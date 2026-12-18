@@ -51,6 +51,7 @@ struct App {
     screens: Vec<Screen>,
     island: Island,
     menu_pending: bool,
+    cfg_mtime: Option<std::time::SystemTime>,
     audio_rx: audio::Shared,
     astate: AudioState,
     media: media::Shared,
@@ -230,7 +231,7 @@ impl App {
 
     fn set_effect(&mut self, key: &str) {
         self.cfg.general.active_effect = key.to_string();
-        self.cfg.save();
+        self.save_cfg();
         // Compiled in the background; the crossfade starts when it is ready (no hitch).
         self.gpu.request_effect(key);
     }
@@ -299,16 +300,16 @@ impl App {
     fn menu_command(&mut self, id: usize) {
         match id {
             100..=199 if id - 100 < EFFECTS.len() => self.set_effect(EFFECTS[id - 100].0),
-            200..=299 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.cfg.save(); }
-            300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.cfg.save(); }
-            400 => { self.cfg.card.visible = !self.cfg.card.visible; self.cfg.save(); }
+            200..=299 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.save_cfg(); }
+            300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.save_cfg(); }
+            400 => { self.cfg.card.visible = !self.cfg.card.visible; self.save_cfg(); }
             410 => {
                 self.cfg.lyrics.enabled = !self.cfg.lyrics.enabled;
-                self.cfg.save();
+                self.save_cfg();
                 self.lyr = (0, Vec::new());
                 if self.cfg.lyrics.enabled { self.lyr_due = Some((Instant::now(), self.track_seen)); }
             }
-            411 => { self.cfg.lyrics.on_wallpaper = !self.cfg.lyrics.on_wallpaper; self.cfg.save(); }
+            411 => { self.cfg.lyrics.on_wallpaper = !self.cfg.lyrics.on_wallpaper; self.save_cfg(); }
             430 => crate::autostart::set_enabled(!crate::autostart::is_enabled()),
             440 => self.reload(),
             441 => open(&config::path(), Some("notepad.exe")),
@@ -318,22 +319,51 @@ impl App {
         }
     }
 
+    fn save_cfg(&mut self) {
+        self.cfg.save();
+        self.cfg_mtime = Config::mtime();
+    }
+
     fn reload(&mut self) {
-        let mode = self.cfg.general.wallpaper_mode.clone();
-        self.cfg = Config::load();
+        let old = std::mem::replace(&mut self.cfg, Config::load());
         self.island.apply_text(&self.cfg);
-        if self.cfg.general.wallpaper_mode != mode {
-            crate::info!("Recréation du fond animé (mode changé)");
+        if self.cfg.island != old.island {
+            self.rebuild_island();
+        }
+        if self.cfg.general.wallpaper_mode != old.general.wallpaper_mode || self.cfg.general.render_scale != old.general.render_scale {
+            crate::info!("Recréation du fond animé (mode ou résolution changés)");
             self.destroy_screens();
             self.rebuild_at = Some(Instant::now() + Duration::from_millis(500));
         }
+        if self.cfg.lyrics.enabled && !old.lyrics.enabled { self.lyr_due = Some((Instant::now(), self.track_seen)); }
         let eff = self.effect();
         self.gpu.request_effect(&eff);
         crate::info!("Configuration rechargée");
     }
 
+    /// The island's size, position or screen changed: rebuild it with the current track.
+    fn rebuild_island(&mut self) {
+        match Island::new(&self.cfg) {
+            Ok(mut isl) => {
+                let snap = self.media.lock().unwrap().clone();
+                isl.title = snap.title.clone();
+                isl.artist = snap.artist.clone();
+                isl.set_cover(snap.cover.as_deref().map(|v| v.as_slice()));
+                isl.set_palette(self.pal_target.main, self.pal_target.accent);
+                self.island = isl;
+            }
+            Err(e) => crate::warn!("Bulle : {e}"),
+        }
+    }
+
     fn watchdog(&mut self) {
         self.island.watchdog();
+        // config.json edited by hand: apply it without restarting
+        let m = Config::mtime();
+        if m.is_some() && m != self.cfg_mtime {
+            self.cfg_mtime = m;
+            self.reload();
+        }
         if self.waiting_desktop > 0 {
             if desktop::desktop_ready() {
                 self.waiting_desktop += 1;
@@ -510,6 +540,7 @@ pub fn run() {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
 
         let mut cfg = Config::load();
+        cfg.save(); // writes the new settings (with their defaults) so they can be edited
         if args.iter().any(|a| a == "--demo-lyrics") {
             desktop::DEMO.store(true, Ordering::Relaxed);
             cfg.general.wallpaper_mode = "window".into();
@@ -542,7 +573,7 @@ pub fn run() {
 
         let now = Instant::now();
         let mut app = App {
-            cfg, gpu, screens: Vec::new(), island, menu_pending: false, audio_rx, astate: AudioState::default(), media, cmd: tx,
+            cfg, gpu, screens: Vec::new(), island, menu_pending: false, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
             lyr_slot: Arc::new(Mutex::new(None)), lyr: (0, Vec::new()), lyr_due: None,
             pal: Palette::default(), pal_target: Palette::default(), track_seen: 0, last_playing: now, pending: None,
             tray, waiting_desktop: 0, rebuild_at: None, last: now, next_frame: now, next_card: now,
