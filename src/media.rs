@@ -14,6 +14,8 @@ pub struct Snapshot {
     pub playing: bool,
     pub title: String,
     pub artist: String,
+    /// App that plays (media session id, e.g. Spotify.exe).
+    pub app: String,
     pub cover: Option<Arc<Vec<u8>>>,
     pub track_id: u64,
     pub pos: f64,
@@ -117,7 +119,7 @@ fn run(shared: &Shared, stop: &AtomicBool, rx: &Receiver<Cmd>) {
             let title = props.Title()?.to_string();
             let artist = props.Artist()?.to_string();
             let app = sess.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-            let key = (title.clone(), artist.clone(), app);
+            let key = (title.clone(), artist.clone(), app.clone());
             let changed = last_key.as_ref() != Some(&key);
             let cover = if changed { read_thumbnail(&props).ok().map(Arc::new) } else { None };
             let mut s = shared.lock().unwrap();
@@ -125,7 +127,7 @@ fn run(shared: &Shared, stop: &AtomicBool, rx: &Receiver<Cmd>) {
                 last_key = Some(key);
                 track_id += 1;
                 crate::info!("Lecture : {artist} - {title}");
-                s.title = title; s.artist = artist; s.cover = cover; s.track_id = track_id;
+                s.title = title; s.artist = artist; s.app = app; s.cover = cover; s.track_id = track_id;
             }
             s.has_session = true; s.playing = playing; s.pos = pos; s.dur = dur; s.at = Some(Instant::now());
             Ok(())

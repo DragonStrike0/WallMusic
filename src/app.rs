@@ -227,6 +227,8 @@ impl App {
             Action::Prev => { let _ = self.cmd.send(Cmd::Prev); }
             Action::Next => { let _ = self.cmd.send(Cmd::Next); }
             Action::PlayPause => { let _ = self.cmd.send(Cmd::PlayPause); }
+            // index 0 is the track playing now: the list in the island starts at 1
+            Action::Search(i) => if let Some(e) = self.island.history.get(i) { crate::history::open_search(e); },
             Action::Seek(f) => {
                 let mut m = self.media.lock().unwrap();
                 let pos = f as f64 * m.dur;
@@ -546,6 +548,10 @@ impl App {
             self.island.title = snap.title.clone();
             self.island.artist = snap.artist.clone();
             self.island.peek_track();
+            if snap.has_session && !snap.title.is_empty() && snap.title != "En attente" {
+                crate::history::add(&mut self.island.history, crate::history::Entry {
+                    title: snap.title.clone(), artist: snap.artist.clone(), app: snap.app.clone(), at: crate::history::now() });
+            }
             self.lyr = (snap.track_id, Vec::new());
             if self.cfg.lyrics.enabled && !snap.title.is_empty() {
                 self.lyr_due = Some((now + Duration::from_millis(1200), snap.track_id)); // let the duration arrive

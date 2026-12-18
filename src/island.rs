@@ -40,16 +40,19 @@ const MAX_H: f32 = 240.0;
 const COVER: f32 = 124.0;
 const X0: f32 = 160.0; // open layout: text column
 const COL_W: f32 = 340.0;
+const HIST_Y: f32 = 42.0; // recent tracks list: first row, row height, rows
+const HIST_ROW: f32 = 24.0;
+const HIST_ROWS: usize = 5;
 
 fn rest(playing: bool) -> Shape { Shape { w: if playing { 80.0 } else { 44.0 }, h: REST_H, r: 2.5, s: 0.0 } }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode { Rest, Peek, Volume, Open }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Hit { None, Prev, Play, Next, Volume, Bar, Body, Line }
+#[derive(Clone, Copy, PartialEq, Hash)]
+enum Hit { None, Prev, Play, Next, Volume, Bar, Body, Line, History, Row(u8) }
 
-pub enum Action { Prev, PlayPause, Next, Seek(f32) }
+pub enum Action { Prev, PlayPause, Next, Seek(f32), Search(usize) }
 
 #[derive(Default, Clone, Copy)]
 struct Spring { x: f32, v: f32 }
@@ -228,6 +231,10 @@ pub struct Island {
     pub dur: f64,
     pub bass: f32,
     pub spectrum: [f32; 4],
+    /// Recently played (first = current track), and the "recent" view of the open island.
+    pub history: Vec<crate::history::Entry>,
+    view_hist: bool,
+    hist_t: f32,
     seek_preview: Option<(f32, Instant)>,
     /// Test mode (--demo-island): scripted states instead of the mouse.
     pub demo: Option<Instant>,
@@ -295,7 +302,7 @@ impl Island {
                 pending_actions: Vec::new(), enabled: cfg.card.visible,
                 title: String::new(), artist: String::new(), lyric: String::new(), lyric_old: String::new(),
                 lyric_shown: String::new(), lyric_t: 1.0, playing: false, pos: 0.0, dur: 0.0, bass: 0.0, spectrum: [0.0; 4],
-                seek_preview: None, demo: None, painted: 0, grow: false, tgt_h: REST_H,
+                seek_preview: None, history: crate::history::load(), view_hist: false, hist_t: 0.0, demo: None, painted: 0, grow: false, tgt_h: REST_H,
             })
         }
     }
@@ -404,6 +411,14 @@ impl Island {
         if self.mode != Mode::Open || self.open_a < 0.6 {
             return if x >= 0.0 && x <= self.gw.x && y <= self.gh.x + 2.0 { Hit::Line } else { Hit::None };
         }
+        if self.history.len() > 1 && (x - (OPEN.w - 30.0)).abs() <= 14.0 && (y - 26.0).abs() <= 14.0 { return Hit::History; }
+        if self.view_hist {
+            if x >= X0 - 6.0 && x <= X0 + COL_W + 6.0 && y >= HIST_Y {
+                let i = ((y - HIST_Y) / HIST_ROW) as usize;
+                if i < HIST_ROWS && i + 1 < self.history.len() { return Hit::Row(i as u8); }
+            }
+            return Hit::Body;
+        }
         let cy = 112.0;
         if (y - cy).abs() <= 20.0 {
             for (h, cx) in [(Hit::Prev, X0 + 17.0), (Hit::Play, X0 + 62.0), (Hit::Next, X0 + 107.0)] {
@@ -423,7 +438,7 @@ impl Island {
         unsafe {
             match msg {
                 WM_SETCURSOR => {
-                    let hand = matches!(self.hover, Hit::Prev | Hit::Play | Hit::Next | Hit::Bar | Hit::Volume | Hit::Line);
+                    let hand = matches!(self.hover, Hit::Prev | Hit::Play | Hit::Next | Hit::Bar | Hit::Volume | Hit::Line | Hit::History | Hit::Row(_));
                     SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).unwrap_or_default());
                     true
                 }
@@ -463,6 +478,8 @@ impl Island {
                             Hit::Prev => self.pending_actions.push(Action::Prev),
                             Hit::Next => self.pending_actions.push(Action::Next),
                             Hit::Play | Hit::Line => self.pending_actions.push(Action::PlayPause),
+                            Hit::History => self.view_hist = !self.view_hist,
+                            Hit::Row(i) => self.pending_actions.push(Action::Search(i as usize + 1)),
                             _ => {}
                         },
                         _ => {}
@@ -509,6 +526,7 @@ impl Island {
             let t = t0.elapsed().as_secs_f32();
             self.mode = if t < 3.5 { Mode::Peek } else if t < 4.5 { Mode::Rest } else if t < 6.0 { Mode::Volume }
                         else if t < 6.6 { Mode::Rest } else if t < 10.0 { Mode::Open } else { Mode::Rest };
+            self.view_hist = (8.2..10.0).contains(&t);
             self.mode_until = None;
         } else {
         // Hover: open after a short rest on the line, or when the mouse presses against the top edge above it.
@@ -530,6 +548,7 @@ impl Island {
                 self.mode = Mode::Rest;
                 self.leave = None;
                 self.hover = Hit::None;
+                self.view_hist = false;
             }
         } else {
             let edge = near(130.0, 1.0);
@@ -587,6 +606,7 @@ impl Island {
             self.lyric_old = std::mem::replace(&mut self.lyric_shown, self.lyric.clone());
             self.lyric_t = 0.0;
         }
+        ease(&mut self.hist_t, if self.view_hist && self.mode == Mode::Open { 1.0 } else { 0.0 }, dt, 0.09);
         if self.lyric_t < 1.0 { self.lyric_t = (self.lyric_t + dt / 0.3).min(1.0); }
 
         // Repaint only when something visible changed (software rendering + window update cost).
@@ -598,7 +618,7 @@ impl Island {
 
         let moving = !(self.gw.settled(target.w) && self.gh.settled(target.h) && self.gs.settled(target.s))
             || [self.open_a, self.peek_a, self.vol_a].iter().any(|a| *a > 0.002 && *a < 0.998)
-            || self.lyric_t < 1.0 || self.dwell.is_some();
+            || self.lyric_t < 1.0 || self.dwell.is_some() || (self.hist_t > 0.002 && self.hist_t < 0.998);
         if moving { Duration::from_millis(8) }
         else if self.mode != Mode::Rest || self.playing { Duration::from_millis(33) } // the line breathes with the bass
         else { Duration::from_millis(50) }
@@ -613,7 +633,8 @@ impl Island {
                   q(self.peek_a, 255.0), q(self.vol_a, 255.0), q(self.vol, 1000.0), q(self.lyric_t, 60.0),
                   q(self.line[0], 255.0), q(self.line[1], 255.0), q(self.line[2], 255.0),
                   q(self.bg[0], 255.0), q(self.bg[1], 255.0), q(self.bg[2], 255.0)] { v.hash(&mut h); }
-        (self.hover as u8, self.press as u8, self.playing, self.cover.is_some()).hash(&mut h);
+        (self.hover, self.press, self.playing, self.cover.is_some(), q(self.hist_t, 255.0)).hash(&mut h);
+        if self.hist_t > 0.004 { for e in self.history.iter().take(HIST_ROWS + 1) { (&e.title, crate::history::ago(e.at)).hash(&mut h); } }
         if self.open_a > 0.004 {
             (&self.title, &self.artist, &self.lyric_shown, &self.lyric_old).hash(&mut h);
             self.progress().map(|p| q(p, COL_W * self.scale)).hash(&mut h);
@@ -742,6 +763,10 @@ impl Island {
                 let a_cov = oa * sm(0.35, 0.75, openness);
                 let a_txt = oa * sm(0.5, 0.9, openness);
                 let a_ctl = oa * sm(0.65, 1.0, openness);
+                // "recent tracks" view: crossfades with the player (the cover stays)
+                let hv = self.hist_t;
+                let a_txt = a_txt * (1.0 - hv);
+                let a_ctl = a_ctl * (1.0 - hv);
                 let pop = 0.86 + 0.14 * a_cov;
                 let cs = COVER * pop;
                 cover(18.0 + (COVER - cs) / 2.0, 22.0 + (COVER - cs) / 2.0, cs, 16.0, a_cov);
@@ -785,6 +810,31 @@ impl Island {
                     if self.opts.show_times {
                         text(&time_str(cur), &f.small, X0, 146.0, 80.0, 16.0, 0.6 * a_ctl);
                         text(&format!("-{}", time_str(self.dur - cur)), &f.small_r, X0 + COL_W - 80.0, 146.0, 80.0, 16.0, 0.6 * a_ctl);
+                    }
+                }
+            }
+
+            // ---- recent tracks ----
+            if oa > 0.004 && self.history.len() > 1 {
+                let a_btn = oa * sm(0.5, 0.9, openness);
+                let on = self.view_hist || self.hover == Hit::History;
+                let (bx, by) = (l + OPEN.w - 30.0, 26.0);
+                if on { rt.FillEllipse(&D2D1_ELLIPSE { point: pt(bx, by), radiusX: 13.0, radiusY: 13.0 }, &white(0.12 * a_btn)); }
+                let b = white(if on { 0.95 } else { 0.55 } * a_btn);
+                rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(bx, by), radiusX: 7.0, radiusY: 7.0 }, &b, 1.5, None);
+                rt.DrawLine(pt(bx, by), pt(bx, by - 4.0), &b, 1.5, None);
+                rt.DrawLine(pt(bx, by), pt(bx + 3.0, by + 1.5), &b, 1.5, None);
+                let oo = self.open_a * sm(0.5, 0.9, openness) * self.hist_t;
+                if oo > 0.004 {
+                    text("Récemment joués", &f.small, X0, 18.0, COL_W - 40.0, 16.0, 0.6 * oo);
+                    for (i, e) in self.history.iter().skip(1).take(HIST_ROWS).enumerate() {
+                        let y = HIST_Y + i as f32 * HIST_ROW;
+                        if self.hover == Hit::Row(i as u8) {
+                            rt.FillRoundedRectangle(&rrect(l + X0 - 6.0, y, l + X0 + COL_W + 6.0, y + HIST_ROW - 2.0, 7.0), &white(0.10 * oo));
+                        }
+                        text(&e.title, &f.peek_title, X0, y + 2.0, COL_W * 0.5, 20.0, oo);
+                        text(&e.artist, &f.peek_artist, X0 + COL_W * 0.52, y + 4.0, COL_W * 0.28, 18.0, 0.7 * oo);
+                        text(&crate::history::ago(e.at), &f.small_r, X0 + COL_W - 64.0, y + 5.0, 64.0, 16.0, 0.5 * oo);
                     }
                 }
             }

@@ -6,6 +6,7 @@ mod autostart;
 mod config;
 mod desktop;
 mod fft;
+mod history;
 mod image;
 mod island;
 mod log;
