@@ -53,6 +53,9 @@ struct App {
     screens: Vec<Screen>,
     island: Island,
     menu_pending: bool,
+    /// Test/showcase: fake lyrics (--demo-lyrics), and a window of this size instead of the screen (--size WxH).
+    fake_lyrics: bool,
+    frame_size: Option<(i32, i32)>,
     upd: crate::update::Shared,
     next_update_check: Instant,
     upd_notified: bool,
@@ -214,7 +217,14 @@ impl App {
     fn create_screens(&mut self) {
         let desktop_mode = self.cfg.general.wallpaper_mode != "window";
         self.monitors = desktop::monitors();
-        for rect in self.monitors.clone() {
+        let mut rects = self.monitors.clone();
+        if let (Some((w, h)), Some(m)) = (self.frame_size, rects.first().copied()) {
+            // showcase: one window of the given size, centred at the top of the first monitor
+            let (w, h) = (w.min(m.right - m.left), h.min(m.bottom - m.top));
+            let left = (m.left + m.right) / 2 - w / 2;
+            rects = vec![RECT { left, top: m.top, right: left + w, bottom: m.top + h }];
+        }
+        for rect in rects {
             let Some(place) = desktop::create_wallpaper_window(rect, desktop_mode) else { continue };
             let (w, h) = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
             let scale = self.cfg.render_scale(w as i32, h as i32);
@@ -617,7 +627,7 @@ impl App {
             if id == self.track_seen { self.lyr = (id, lines); }
         }
         let mut pos = snap.position();
-        if desktop::DEMO.load(Ordering::Relaxed) {
+        if self.fake_lyrics {
             // Test lyrics: a new line every 2.2 s.
             const DEMO: [&str; 8] = ["Les lumières de la ville s'allument doucement", "Et la musique remplit la nuit",
                 "On danse encore sous les néons", "", "Chaque battement nous rapproche un peu plus",
@@ -722,7 +732,8 @@ pub fn run() {
 
         let mut cfg = Config::load();
         cfg.save(); // writes the new settings (with their defaults) so they can be edited
-        if args.iter().any(|a| a == "--demo-lyrics") {
+        // --showcase: the wallpaper in a window in front of everything (with the real lyrics), for screenshots
+        if args.iter().any(|a| a == "--demo-lyrics" || a == "--showcase") {
             desktop::DEMO.store(true, Ordering::Relaxed);
             cfg.general.wallpaper_mode = "window".into();
             cfg.lyrics.enabled = true;
@@ -754,7 +765,9 @@ pub fn run() {
 
         let now = Instant::now();
         let mut app = App {
-            cfg, gpu, screens: Vec::new(), island, menu_pending: false, upd: Default::default(), next_update_check: now + Duration::from_secs(30), upd_notified: false, power: crate::power::source(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
+            cfg, gpu, screens: Vec::new(), island, menu_pending: false, fake_lyrics: args.iter().any(|a| a == "--demo-lyrics"),
+            frame_size: args.iter().position(|a| a == "--size").and_then(|i| args.get(i + 1))
+                .and_then(|v| v.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))), upd: Default::default(), next_update_check: now + Duration::from_secs(30), upd_notified: false, power: crate::power::source(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
             lyr_slot: Arc::new(Mutex::new(None)), lyr: (0, Vec::new()), lyr_due: None,
             pal: Palette::default(), pal_target: Palette::default(), cover_pal: None, track_seen: 0, last_playing: now, pending: None,
             tray, waiting_desktop: 0, rebuild_at: None, last: now, next_frame: now, next_card: now,

@@ -525,8 +525,8 @@ impl Island {
         if let Some(t0) = self.demo {
             let t = t0.elapsed().as_secs_f32();
             self.mode = if t < 3.5 { Mode::Peek } else if t < 4.5 { Mode::Rest } else if t < 6.0 { Mode::Volume }
-                        else if t < 6.6 { Mode::Rest } else if t < 10.0 { Mode::Open } else { Mode::Rest };
-            self.view_hist = (8.2..10.0).contains(&t);
+                        else if t < 6.6 { Mode::Rest } else if t < 12.0 { Mode::Open } else { Mode::Rest };
+            self.view_hist = (10.4..12.0).contains(&t);
             self.mode_until = None;
         } else {
         // Hover: open after a short rest on the line, or when the mouse presses against the top edge above it.
