@@ -2,10 +2,10 @@
 
 WallMusic est un fond d'écran animé pour Windows 10/11 qui réagit à la musique en cours de lecture :
 
-- les couleurs viennent de la pochette ;
+- les couleurs viennent de la pochette, ou d'un thème ;
 - les effets suivent la basse, les médiums et le tempo ;
 - les paroles s'affichent synchronisées ;
-- une « bulle musicale » accrochée en haut de l'écran permet de piloter la lecture.
+- une « bulle musicale » accrochée au bord de l'écran permet de piloter la lecture.
 
 Le programme est écrit en Rust, avec Direct3D 11 pour les effets et Direct2D pour le texte et la bulle. Il tient en un seul `.exe` d'environ 0,7 Mo, sans rien à installer. Mesures à 60 images/s sur un écran 2880×1800 : environ 32 Mo de RAM et 6 à 15 % d'un cœur CPU.
 
@@ -22,12 +22,14 @@ dist\WallMusic.exe
 
 Tout se règle depuis l'icône de la zone de notification :
 
-- effet ;
-- intensité ;
-- images par seconde (jusqu'à 60) ;
-- bulle musicale ;
+- effet, intensité, vitesse, images par seconde (jusqu'à 60) ;
+- couleurs (pochette, thèmes, couleur fixe) ;
+- bulle musicale (position, éléments affichés, ouvertures automatiques) ;
 - paroles ;
-- démarrage avec Windows.
+- économie sur batterie, pause pour l'application au premier plan ;
+- mises à jour, démarrage avec Windows.
+
+Les modifications faites à la main dans `config.json` s'appliquent dans les 2 secondes, sans redémarrer.
 
 ## Effets
 
@@ -40,28 +42,67 @@ Tout se règle depuis l'icône de la zone de notification :
 | Champ d'étoiles | Voyage spatial qui accélère sur les beats |
 | Aurore boréale | Rideaux de lumière qui s'ouvrent sur la basse |
 | Nébuleuse liquide | Fluide coloré par la palette, aux variations lentes |
+| Ondes | Un anneau part du centre à chaque beat (calé sur le tempo quand il est détecté) |
+| Synthwave | Grille en perspective qui défile au tempo, soleil rayé qui pulse sur la basse |
+| Oscilloscope néon | La vraie forme d'onde du son, avec halo |
+
+Chaque effet a ses réglages dans `config.json` (section `effects`), tous facultatifs, plus `speed` pour sa vitesse :
+
+| Effet | Réglages (valeur par défaut) |
+|---|---|
+| `ribbon` | `count` (15), `amplitude` (1), `width` (1) |
+| `lava` | `size` (1), `glow` (1) |
+| `cover` | `zoom` (1), `vignette` (1) |
+| `spectrum` | `radius` (1), `bars` (1) |
+| `starfield` | `density` (1), `size` (1) |
+| `aurora` | `bands` (3), `brightness` (1) |
+| `nebula` | `zoom` (1), `swirl` (1), `brightness` (1) |
+| `waves` | `thickness` (1), `orb` (1) |
+| `synthwave` | `sun` (1), `grid` (1) |
+| `scope` | `thickness` (1), `height` (1) |
+
+Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoom": 1.8 } }`.
 
 ## config.json
 
 | Clé | Rôle |
 |---|---|
-| `general.active_effect` | `ribbon`, `lava`, `cover`, `spectrum`, `starfield`, `aurora`, `nebula` |
+| `general.active_effect` | `ribbon`, `lava`, `cover`, `spectrum`, `starfield`, `aurora`, `nebula`, `waves`, `synthwave`, `scope` |
 | `general.wallpaper_mode` | `desktop` (derrière les icônes) ou `window` (fenêtre en arrière-plan) |
-| `general.intensity` / `general.fps` | Force des réactions ; images par seconde |
+| `general.intensity` / `general.fps` / `general.speed` | Force des réactions ; images par seconde ; vitesse de tous les effets |
 | `general.render_scale` | `auto`, ou de 0.25 à 1.0 : résolution interne des effets. Plus bas = moins de GPU |
-| `card.visible` | Affiche la bulle musicale en haut de l'écran |
+| `theme.mode` | `cover` (couleurs de la pochette), `preset` ou `fixed` |
+| `theme.preset` | `neon`, `sunset`, `ocean`, `pastel`, `forest`, `mono` |
+| `theme.color` | Couleur du mode `fixed`, ex. `#4f78c8` |
+| `theme.saturation` / `theme.brightness` | De 0 à 2 (1 = inchangé), appliqués à toutes les couleurs |
+| `card.visible` | Affiche la bulle musicale |
+| `island.position` | `top`, `top-left`, `top-right` ou `bottom` |
+| `island.screen` | `primary`, ou `mouse` pour suivre l'écran où se trouve la souris |
+| `island.scale` / `island.opacity` | Taille (0.6 à 1.6) ; opacité (0.3 à 1) |
+| `island.open_delay_ms` | Temps de survol avant l'ouverture (150 par défaut) |
+| `island.show_lyrics` / `show_times` / `show_volume` | Éléments affichés dans la bulle ouverte |
+| `island.pop_on_track` / `pop_on_volume` | Ouvertures automatiques : nouveau morceau, changement de volume |
+| `power.battery_saver` / `power.battery_fps` | Sur batterie : images par seconde limitées (30 par défaut, 15 avec l'économiseur Windows) |
+| `power.pause_when` | Liste d'exe (ex. `["obs64.exe", "Resolve.exe"]`) qui mettent le fond en pause et cachent la bulle |
+| `power.pause_mode` | `foreground` (l'app est au premier plan) ou `running` (l'app est simplement lancée) |
+| `updates.enabled` / `updates.repo` | Mises à jour depuis les Releases GitHub du dépôt `propriétaire/nom` (vide = désactivé) |
 | `text.*` | Polices et tailles. Les polices du dossier `Fonts` (ex. `Bonheur Royale`) sont disponibles |
 
 ## Bulle musicale
 
-Au repos, c'est un fin trait aux couleurs de la pochette, centré en haut de l'écran principal, qui respire sur la basse.
+Au repos, c'est un fin trait aux couleurs de la pochette, accroché au bord de l'écran (en haut au centre par défaut), qui ondule sur la basse.
 
-- **Ouverture** : laissez la souris un instant dessus, ou poussez-la contre le bord haut juste au-dessus. La bulle « tombe » du bord de l'écran avec un ressort.
+- **Ouverture** : laissez la souris un instant dessus, ou poussez-la contre le bord de l'écran juste à côté. La bulle se comporte comme une goutte : elle s'étire, reliée au bord par un col, puis s'étale avec un rebond. À la fermeture, elle est aspirée vers le bord.
 - **Contenu** : pochette, titre, artiste, ligne de paroles, boutons, volume, barre de progression avec les temps.
 - **Nouveau morceau** : elle montre le titre pendant 3 s.
 - **Volume changé** (clavier, Windows ou ailleurs) : elle montre le niveau pendant 1,5 s.
+- **Récemment joués** : le bouton horloge de la bulle ouverte affiche les derniers morceaux. Un clic en lance la recherche dans le lecteur d'origine (Spotify, Deezer) ou sur YouTube, car Windows ne permet pas de rejouer directement un morceau passé dans une autre application. L'historique est gardé dans `history.json`.
 - **Gestes** : clic sur le trait = lecture/pause, molette = volume, clic molette = morceau suivant.
 - Elle se cache quand un jeu ou une vidéo est en plein écran. Hors de sa forme, les clics passent aux fenêtres en dessous.
+
+## Mises à jour
+
+Renseignez `updates.repo` (par ex. `"mon-compte/WallMusic"`) avec un dépôt GitHub dont les Releases contiennent `WallMusic.exe` et un tag de version (`v3.1.0`). WallMusic vérifie 30 secondes après le démarrage puis une fois par jour, et affiche une notification Windows si une version plus récente existe. « Installer la mise à jour » dans le menu la télécharge, remplace l'exe et redémarre.
 
 ## Paroles
 
@@ -82,7 +123,10 @@ src/
   image.rs       décodage de la pochette (WIC), flou, palette
   render.rs      rendu Direct3D 11 + paroles Direct2D
   shaders/       effets en HLSL
-  island.rs      bulle musicale en haut de l'écran
+  island.rs      bulle musicale (goutte) au bord de l'écran
+  history.rs     morceaux récemment joués
+  power.rs       batterie, applications qui mettent en pause
+  update.rs      mises à jour depuis GitHub
   desktop.rs     intégration derrière les icônes (y compris Windows 11 24H2+)
   autostart.rs   démarrage avec Windows
   config.rs      config.json
@@ -93,4 +137,4 @@ Options de test :
 - `--multi` lance le programme même si une autre instance tourne ;
 - `--quit-after N` le ferme au bout de N secondes ;
 - `--demo-lyrics` affiche le fond au premier plan avec de fausses paroles, pour juger le rendu ;
-- `--demo-island` fait passer la bulle par tous ses états (nouveau morceau, volume, ouverte).
+- `--demo-island` fait passer la bulle par tous ses états (nouveau morceau, volume, ouverte, récemment joués).
