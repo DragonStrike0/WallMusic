@@ -61,6 +61,7 @@ struct App {
     lyr_due: Option<(Instant, u64)>,
     pal: Palette,
     pal_target: Palette,
+    cover_pal: Option<Palette>,
     track_seen: u64,
     last_playing: Instant,
     pending: Option<Change>,
@@ -244,6 +245,12 @@ impl App {
         self.next_frame = Instant::now();
     }
 
+    /// Recomputes the target colours from the cover and the theme settings (they fade in).
+    fn apply_theme(&mut self) {
+        self.pal_target = crate::image::themed(self.cover_pal.as_ref(), &self.cfg.theme);
+        self.island.set_palette(self.pal_target.main, self.pal_target.accent);
+    }
+
     fn apply_change(&mut self) {
         match self.pending.take() {
             Some(Change::Effect) => {
@@ -253,8 +260,8 @@ impl App {
             Some(Change::Track(cover)) => {
                 let pal = self.gpu.set_cover(cover.as_deref().map(|v| v.as_slice()));
                 self.island.set_cover(cover.as_deref().map(|v| v.as_slice()));
-                self.pal_target = pal.unwrap_or_default();
-                self.island.set_palette(self.pal_target.main, self.pal_target.accent);
+                self.cover_pal = pal;
+                self.apply_theme();
             }
             None => {}
         }
@@ -281,6 +288,12 @@ impl App {
             let s = sub("Images par seconde");
             for (i, n) in FPS_CHOICES.iter().enumerate() { add(s, 300 + i, &n.to_string(), *n == self.cfg.general.fps); }
             let sep = || { let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null()); };
+            let s = sub("Couleurs");
+            let th = &self.cfg.theme;
+            add(s, 500, "Couleurs de la pochette", th.mode == "cover");
+            let _ = AppendMenuW(s, MF_SEPARATOR, 0, PCWSTR::null());
+            for (i, p) in crate::image::PRESETS.iter().enumerate() { add(s, 501 + i, p.1, th.mode == "preset" && th.preset == p.0); }
+            if crate::image::parse_hex(&th.color).is_some() { add(s, 520, &format!("Couleur fixe ({})", th.color), th.mode == "fixed"); }
             sep();
             add(m, 400, "Bulle musicale en haut de l'écran", self.cfg.card.visible);
             sep();
@@ -302,6 +315,14 @@ impl App {
             100..=199 if id - 100 < EFFECTS.len() => self.set_effect(EFFECTS[id - 100].0),
             200..=299 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.save_cfg(); }
             300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.save_cfg(); }
+            500 => { self.cfg.theme.mode = "cover".into(); self.save_cfg(); self.apply_theme(); }
+            501..=519 if id - 501 < crate::image::PRESETS.len() => {
+                self.cfg.theme.mode = "preset".into();
+                self.cfg.theme.preset = crate::image::PRESETS[id - 501].0.into();
+                self.save_cfg();
+                self.apply_theme();
+            }
+            520 => { self.cfg.theme.mode = "fixed".into(); self.save_cfg(); self.apply_theme(); }
             400 => { self.cfg.card.visible = !self.cfg.card.visible; self.save_cfg(); }
             410 => {
                 self.cfg.lyrics.enabled = !self.cfg.lyrics.enabled;
@@ -327,6 +348,7 @@ impl App {
     fn reload(&mut self) {
         let old = std::mem::replace(&mut self.cfg, Config::load());
         self.island.apply_text(&self.cfg);
+        self.apply_theme();
         if self.cfg.island != old.island {
             self.rebuild_island();
         }
@@ -575,7 +597,7 @@ pub fn run() {
         let mut app = App {
             cfg, gpu, screens: Vec::new(), island, menu_pending: false, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
             lyr_slot: Arc::new(Mutex::new(None)), lyr: (0, Vec::new()), lyr_due: None,
-            pal: Palette::default(), pal_target: Palette::default(), track_seen: 0, last_playing: now, pending: None,
+            pal: Palette::default(), pal_target: Palette::default(), cover_pal: None, track_seen: 0, last_playing: now, pending: None,
             tray, waiting_desktop: 0, rebuild_at: None, last: now, next_frame: now, next_card: now,
             next_watch: now + Duration::from_secs(2), stop, quit: false, monitors: Vec::new(), frames: 0, started: now,
         };

@@ -63,6 +63,7 @@ pub fn blur(img: &mut Image, radius: usize, passes: usize) {
 
 pub type Rgb = [f32; 3];
 
+#[derive(Clone)]
 pub struct Palette {
     pub bg: Rgb,
     pub main: Rgb,
@@ -156,7 +157,48 @@ pub fn palette(img: &Image) -> Palette {
         .unwrap_or_else(|| lighter(main, 1.3));
     let main = vivid(main, 0.35, 0.45);
     let accent = vivid(accent, 0.4, 0.6);
+    from_colors(main, accent)
+}
+
+/// Colour themes: (key, menu label, main, accent).
+pub const PRESETS: [(&str, &str, u32, u32); 6] = [
+    ("neon", "Néon", 0x7b2ff7, 0x00e5ff),
+    ("sunset", "Coucher de soleil", 0xff5e62, 0xffb347),
+    ("ocean", "Océan", 0x1565c0, 0x26e0c8),
+    ("pastel", "Pastel", 0xb39ddb, 0xffc1d6),
+    ("forest", "Forêt", 0x2e7d32, 0xc6e377),
+    ("mono", "Monochrome", 0x8a8f98, 0xffffff),
+];
+
+fn hex(v: u32) -> Rgb { [((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0] }
+
+pub fn parse_hex(s: &str) -> Option<Rgb> {
+    let s = s.trim().trim_start_matches('#');
+    (s.len() == 6).then(|| u32::from_str_radix(s, 16).ok()).flatten().map(hex)
+}
+
+fn from_colors(main: Rgb, accent: Rgb) -> Palette {
     Palette { bg: scale(main, 1.0 / 4.5), main, highlight: lighter(main, 1.7), shadow: scale(main, 1.0 / 1.5), accent }
+}
+
+/// Final palette: the cover's (or a fixed colour, or a preset), then saturation and brightness.
+pub fn themed(cover: Option<&Palette>, t: &crate::config::Theme) -> Palette {
+    let base = match t.mode.as_str() {
+        "fixed" => {
+            let m = parse_hex(&t.color).unwrap_or(hex(0x4f78c8));
+            let (h, s, v) = to_hsv(m);
+            from_colors(m, from_hsv((h.max(0.0) + 0.12).fract(), s, (v * 1.3).min(1.0)))
+        }
+        "preset" => {
+            let p = PRESETS.iter().find(|p| p.0 == t.preset).unwrap_or(&PRESETS[0]);
+            from_colors(hex(p.2), hex(p.3))
+        }
+        _ => cover.cloned().unwrap_or_default(),
+    };
+    let (sat, bri) = (t.saturation.clamp(0.0, 2.0), t.brightness.clamp(0.2, 2.0));
+    if (sat - 1.0).abs() < 1e-3 && (bri - 1.0).abs() < 1e-3 { return base; }
+    let adj = |c: Rgb| { let (h, s, v) = to_hsv(c); from_hsv(h, (s * sat).min(1.0), (v * bri).min(1.0)) };
+    Palette { bg: adj(base.bg), main: adj(base.main), highlight: adj(base.highlight), shadow: adj(base.shadow), accent: adj(base.accent) }
 }
 
 /// Card background: the main colour, kept dark enough for white text.
