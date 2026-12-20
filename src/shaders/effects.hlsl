@@ -40,6 +40,17 @@ float fbm(float2 p)
     return v;
 }
 float3 over(float3 dst, float3 src, float a) { return lerp(dst, src, saturate(a)); }
+// Final colour. OLED mode (extra.w): near-black becomes true black, so those pixels are switched off.
+float4 finish(float3 c)
+{
+    c = saturate(c);
+    if (extra.w > 0.5)
+    {
+        float m = max(c.r, max(c.g, c.b));
+        c *= smoothstep(0.03, 0.13, m);
+    }
+    return float4(c, 1);
+}
 
 // ---------------------------------------------------------------- Rubans
 float4 ribbon_grad(float g)
@@ -82,7 +93,7 @@ float4 ps_ribbon(float4 pos : SV_Position) : SV_Target
         float4 c = ribbon_grad(saturate((q.y - (by - 100.0)) / 200.0));
         col = over(col, c.rgb, c.a * inside);
     }
-    return float4(col, 1);
+    return finish(col);
 }
 
 // ---------------------------------------------------------------- Lave
@@ -100,7 +111,7 @@ float4 ps_lava(float4 pos : SV_Position) : SV_Target
         float3 src = c.rgb * saturate(c.a * p0.y);
         col = 1.0 - (1.0 - col) * (1.0 - src);   // screen blend
     }
-    return float4(col, 1);
+    return finish(col);
 }
 
 // ---------------------------------------------------------------- Pochette floutée
@@ -124,7 +135,7 @@ float4 ps_cover(float4 pos : SV_Position) : SV_Target
     }
     float v = length((uv - 0.5) * float2(res.x / max(res.x, res.y), res.y / max(res.x, res.y))) / 0.7 * 2.0;
     col *= 1.0 - saturate((170.0 / 255.0) * p0.y) * saturate((v - 0.5) / 0.5);
-    return float4(col, 1);
+    return finish(col);
 }
 
 // ---------------------------------------------------------------- Vinyle (picture disc on a turntable)
@@ -227,7 +238,7 @@ float4 ps_vinyl(float4 pos : SV_Position) : SV_Target
         float3 armC = arm.y > 0.5 ? float3(0.07, 0.07, 0.08) * (1.2 + 0.4 * lit) : float3(0.74, 0.75, 0.78) * lit;
         col = lerp(col, armC, armA);
     }
-    return float4(saturate(col), 1);
+    return finish(col);
 }
 
 // ---------------------------------------------------------------- Champ d'étoiles
@@ -261,7 +272,7 @@ float4 ps_starfield(float4 pos : SV_Position) : SV_Target
         float3 sc = h > 0.85 ? c_accent.rgb : c_high.rgb;
         col += sc * b;
     }
-    return float4(col, 1);
+    return finish(col);
 }
 
 // ---------------------------------------------------------------- Aurore boréale
@@ -287,7 +298,7 @@ float4 ps_aurora(float4 pos : SV_Position) : SV_Target
         col += c * bandv * rays * (0.35 + 0.45 * mid_s + 0.2 * pulse) * (1.0 - 0.6 * upper) * p0.y;
     }
     col *= 1.0 - 0.35 * length(uv - 0.5);
-    return float4(col, 1);
+    return finish(col);
 }
 
 // ---------------------------------------------------------------- Nébuleuse liquide (calm version)
@@ -305,7 +316,7 @@ float4 ps_nebula(float4 pos : SV_Position) : SV_Target
     col = lerp(col, c_high.rgb, saturate(r.x * r.x * 0.5 * (0.3 + 0.4 * mid_s + 0.15 * pulse)));
     col *= (0.7 + 0.5 * f + 0.08 * pulse) * p0.z;
     col *= 1.0 - 0.45 * length(uv - 0.5);
-    return float4(col, 1);
+    return finish(col);
 }
 
 // ---------------------------------------------------------------- Oscilloscope néon
@@ -345,7 +356,7 @@ float4 ps_scope(float4 pos : SV_Position) : SV_Target
     col += c_main.rgb * exp(-d2 / (th * 5.0 + 1.0)) * 0.3;
     col *= 1.0 - 0.5 * length(uv - 0.5);
     col *= 0.95 + 0.05 * sin(pos.y * PI);         // scanlines
-    return float4(col, 1);
+    return finish(col);
 }
 
 // ---------------------------------------------------------------- Transition overlay (alpha blended)

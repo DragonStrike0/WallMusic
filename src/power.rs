@@ -59,3 +59,30 @@ pub fn running_exes() -> HashSet<String> {
     }
     out
 }
+
+/// Highest refresh rate among the connected screens (Hz), 60 when it cannot be read.
+pub fn max_refresh() -> u32 {
+    use windows::Win32::Graphics::Gdi::*;
+    let mut best = 0u32;
+    unsafe {
+        let mut i = 0;
+        loop {
+            let mut dev = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), i, &mut dev, 0).as_bool() { break; }
+            i += 1;
+            if dev.StateFlags & DISPLAY_DEVICE_ACTIVE == 0 { continue; }
+            let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(windows::core::PCWSTR(dev.DeviceName.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+                best = best.max(dm.dmDisplayFrequency);
+            }
+        }
+    }
+    if best < 24 || best > 1000 { 60 } else { best }
+}
+
+/// Frame-rate choices for a screen of `max_hz`; 0 means "the screen's maximum".
+pub fn fps_choices(max_hz: u32) -> Vec<u32> {
+    let mut v: Vec<u32> = [24, 30, 60, 90, 120, 144, 165, 240].into_iter().filter(|f| *f <= max_hz).collect();
+    v.push(0);
+    v
+}

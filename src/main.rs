@@ -16,6 +16,7 @@ mod lyrics_view;
 mod media;
 mod power;
 mod render;
+mod settings;
 mod update;
 
 fn main() {

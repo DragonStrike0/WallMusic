@@ -10,17 +10,20 @@ pub struct General {
     pub active_effect: String,
     pub wallpaper_mode: String, // "desktop" | "window"
     pub intensity: f32,
+    /// Frames per second; 0 = the refresh rate of the screen
     pub fps: u32,
     pub render_scale: serde_json::Value, // "auto" or 0.25..1.0
     /// Animation speed of every effect (multiplies the effect's own "speed")
     pub speed: f32,
     /// Look the cover up online in high resolution (title and artist are sent to Deezer / iTunes)
     pub hd_covers: bool,
+    /// OLED screens: pure blacks (pixels off) and a slow shift of a few pixels against burn-in
+    pub oled: bool,
 }
 impl Default for General {
     fn default() -> Self {
         Self { active_effect: "ribbon".into(), wallpaper_mode: "desktop".into(), intensity: 1.0, fps: 30,
-               render_scale: serde_json::Value::String("auto".into()), speed: 1.0, hd_covers: true }
+               render_scale: serde_json::Value::String("auto".into()), speed: 1.0, hd_covers: true, oled: false }
     }
 }
 

@@ -103,6 +103,9 @@ fn compile(entries: &[(&str, &str)]) -> windows::core::Result<Vec<Vec<u8>>> {
 }
 
 pub struct Gpu {
+    /// OLED mode: pure blacks and a slow pixel shift (burn-in protection)
+    pub oled: bool,
+    born: std::time::Instant,
     pub device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     factory: IDXGIFactory2,
@@ -225,7 +228,7 @@ impl Gpu {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
             Ok(Gpu { device, ctx, factory, vs: vs.unwrap(), blend_ps: blend_ps.unwrap(), blit_ps: blit_ps.unwrap(), ps: None, next_ps: None, compiling: None,
-                     cb: cb.unwrap(), sampler: sampler.unwrap(), alpha_blend: alpha_blend.unwrap(), cover: None, cover_blur: None,
+                     cb: cb.unwrap(), sampler: sampler.unwrap(), alpha_blend: alpha_blend.unwrap(), oled: false, born: std::time::Instant::now(), cover: None, cover_blur: None,
                      d2d, dwrite })
         }
     }
@@ -434,8 +437,9 @@ impl Gpu {
             bass: (audio.bass * k).min(1.0), mid: (audio.mid * k).min(1.0), treble: (audio.treble * k).min(1.0), level: (audio.level * k).min(1.0),
             bass_s: (audio.bass_s * k).min(1.0), mid_s: (audio.mid_s * k).min(1.0), pulse: (audio.pulse() * k).min(1.0), beat: (audio.beat * k).min(1.0),
             energy: audio.energy, mood: audio.mood(), cover_ok: if self.cover.is_some() { 1.0 } else { 0.0 }, angle: st.angle,
-            c_bg: rgba(pal.bg), c_main: rgba(pal.main), c_accent: rgba(pal.accent), c_high: rgba(pal.highlight), c_shadow: rgba(pal.shadow),
-            extra: [st.cover_angle, st.star_z, st.star_speed, 0.0],
+            c_bg: if self.oled { [0.0, 0.0, 0.0, 1.0] } else { rgba(pal.bg) }, c_main: rgba(pal.main), c_accent: rgba(pal.accent),
+            c_high: rgba(pal.highlight), c_shadow: if self.oled { [0.0, 0.0, 0.0, 1.0] } else { rgba(pal.shadow) },
+            extra: [st.cover_angle, st.star_z, st.star_speed, if self.oled { 1.0 } else { 0.0 }],
             params: [[params[0], params[1], params[2], params[3]], [params[4], params[5], params[6], params[7]]],
             ..Default::default()
         };
@@ -446,7 +450,14 @@ impl Gpu {
             let c = self.ctx.clone();
             c.UpdateSubresource(&self.cb, 0, None, &g as *const _ as _, 0, 0);
             c.OMSetRenderTargets(Some(&[Some(scene_rtv.clone())]), None);
-            c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: rw as f32, Height: rh as f32, MaxDepth: 1.0, ..Default::default() }]));
+            // OLED: the whole picture drifts by a few pixels over minutes, the uncovered edge stays black
+            let (ox, oy) = if self.oled {
+                let t = self.born.elapsed().as_secs_f32();
+                let a = 3.0 * rw as f32 / 1920.0;
+                c.ClearRenderTargetView(&scene_rtv, &[0.0, 0.0, 0.0, 1.0]);
+                ((a * (t * std::f32::consts::TAU / 240.0).sin()).round(), (a * (t * std::f32::consts::TAU / 310.0).sin()).round())
+            } else { (0.0, 0.0) };
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: ox, TopLeftY: oy, Width: rw as f32, Height: rh as f32, MaxDepth: 1.0, ..Default::default() }]));
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.VSSetShader(&self.vs, None);
             c.PSSetShader(&ps, None);

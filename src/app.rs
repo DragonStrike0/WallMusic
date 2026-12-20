@@ -23,7 +23,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const SPEEDS: [(&str, f32); 3] = [("Lente", 0.5), ("Normale", 1.0), ("Rapide", 1.7)];
 const ISLAND_POS: [(&str, &str); 4] = [("top", "En haut au centre"), ("top-left", "En haut à gauche"), ("top-right", "En haut à droite"), ("bottom", "En bas au centre")];
 const INTENSITIES: [(&str, f32); 3] = [("Douce", 0.6), ("Normale", 1.0), ("Forte", 1.6)];
-const FPS_CHOICES: [u32; 4] = [24, 30, 50, 60];
 const WM_TRAY: u32 = WM_APP + 1;
 
 // Events from the hidden window, handled by the main loop (never re-entrantly).
@@ -60,6 +59,8 @@ struct App {
     next_update_check: Instant,
     upd_notified: bool,
     power: crate::power::Source,
+    /// Highest refresh rate of the screens (Hz)
+    max_hz: u32,
     /// An app from power.pause_when is in front (or running): no wallpaper frames, island hidden.
     paused: bool,
     /// Last app seen in front that is not WallMusic or the shell (for "pause for this app").
@@ -105,16 +106,18 @@ unsafe extern "system" fn tray_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         }
         WM_DISPLAYCHANGE => { add(EV_DISPLAY); LRESULT(0) }
         // While the tray menu is open its modal loop runs instead of ours: keep animating from a timer.
-        WM_TIMER => {
-            APP.with(|a| if let Ok(mut g) = a.try_borrow_mut() { if let Some(app) = g.as_mut() { app.step(); } });
-            LRESULT(0)
-        }
+        WM_TIMER => { tick(); LRESULT(0) }
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => { if wp.0 != 0 { add(EV_QUIT); } LRESULT(0) }
         WM_CLOSE => { add(EV_QUIT); LRESULT(0) }
         _ if msg != 0 && msg == TASKBAR_CREATED.with(|c| c.get()) => { add(EV_TASKBAR); LRESULT(0) }
         _ => DefWindowProcW(h, msg, wp, lp),
     }
+}
+
+/// One step of the main loop from a timer, while a modal loop (menu, dialog, window move) runs instead of ours.
+pub fn tick() {
+    APP.with(|a| if let Ok(mut g) = a.try_borrow_mut() { if let Some(app) = g.as_mut() { app.step(); } });
 }
 
 /// Mouse messages of the island window (called from its window procedure).
@@ -311,6 +314,9 @@ impl App {
                 let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
                 let _ = AppendMenuW(menu, flags, id, &HSTRING::from(label));
             };
+            add(m, 470, "Réglages…", false);
+            let _ = SetMenuDefaultItem(m, 470, 0);
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             let sub = |label: &str| {
                 let s = CreatePopupMenu().unwrap();
                 let _ = AppendMenuW(m, MF_POPUP, s.0 as usize, &HSTRING::from(label));
@@ -326,7 +332,10 @@ impl App {
             let cur = SPEEDS.iter().map(|x| x.1).min_by(|a, b| (a - self.cfg.general.speed).abs().partial_cmp(&(b - self.cfg.general.speed).abs()).unwrap()).unwrap();
             for (i, (label, v)) in SPEEDS.iter().enumerate() { add(s, 250 + i, label, *v == cur); }
             let s = sub("Images par seconde");
-            for (i, n) in FPS_CHOICES.iter().enumerate() { add(s, 300 + i, &n.to_string(), *n == self.cfg.general.fps); }
+            for (i, n) in crate::power::fps_choices(self.max_hz).iter().enumerate() {
+                let label = if *n == 0 { format!("Maximum de l'écran ({} Hz)", self.max_hz) } else { n.to_string() };
+                add(s, 300 + i, &label, *n == self.cfg.general.fps);
+            }
             let sep = || { let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null()); };
             let s = sub("Couleurs");
             let th = &self.cfg.theme;
@@ -357,6 +366,7 @@ impl App {
                 crate::power::Source::Saver => "Économie sur batterie (économiseur Windows : 15 i/s)".to_string(),
             };
             add(m, 450, &label, self.cfg.power.battery_saver);
+            add(m, 452, "Mode OLED (noirs purs, anti-marquage)", self.cfg.general.oled);
             if let Some(app) = &self.last_app {
                 let on = self.cfg.power.pause_when.iter().any(|e| e.eq_ignore_ascii_case(app));
                 add(m, 451, &format!("Pause quand « {app} » est au premier plan"), on);
@@ -386,7 +396,11 @@ impl App {
             100..=199 if id - 100 < EFFECTS.len() => self.set_effect(EFFECTS[id - 100].0),
             250..=259 if id - 250 < SPEEDS.len() => { self.cfg.general.speed = SPEEDS[id - 250].1; self.save_cfg(); }
             200..=249 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.save_cfg(); }
-            300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.save_cfg(); }
+            300..=399 if id - 300 < crate::power::fps_choices(self.max_hz).len() => {
+                self.cfg.general.fps = crate::power::fps_choices(self.max_hz)[id - 300];
+                self.save_cfg();
+            }
+            452 => { self.cfg.general.oled = !self.cfg.general.oled; self.save_cfg(); }
             460 => { let r = self.upd.lock().unwrap().latest.clone(); if let Some(r) = r { crate::update::download(r, self.upd.clone()); } }
             461 => crate::update::check(crate::update::repo(&self.cfg), self.upd.clone()),
             450 => { self.cfg.power.battery_saver = !self.cfg.power.battery_saver; self.save_cfg(); }
@@ -432,6 +446,7 @@ impl App {
             411 => { self.cfg.lyrics.on_wallpaper = !self.cfg.lyrics.on_wallpaper; self.save_cfg(); }
             430 => crate::autostart::set_enabled(!crate::autostart::is_enabled()),
             440 => self.reload(),
+            470 => crate::settings::open(&self.cfg, app_icon(), self.max_hz),
             441 => open(&config::path(), Some("notepad.exe")),
             442 => open(&config::exe_dir().join("wallmusic.log"), None),
             499 => self.quit = true,
@@ -442,10 +457,26 @@ impl App {
     fn save_cfg(&mut self) {
         self.cfg.save();
         self.cfg_mtime = Config::mtime();
+        crate::settings::sync(&self.cfg);
     }
 
     fn reload(&mut self) {
         let old = std::mem::replace(&mut self.cfg, Config::load());
+        self.cfg_changed(&old);
+        crate::settings::sync(&self.cfg);
+        crate::info!("Configuration rechargée");
+    }
+
+    /// Settings window edit: apply and save it.
+    fn apply_cfg(&mut self, new: Config) {
+        let old = std::mem::replace(&mut self.cfg, new);
+        self.cfg.save();
+        self.cfg_mtime = Config::mtime();
+        self.cfg_changed(&old);
+    }
+
+    /// Applies what differs from the previous config.
+    fn cfg_changed(&mut self, old: &Config) {
         self.island.apply_text(&self.cfg);
         self.apply_theme();
         if self.cfg.island != old.island {
@@ -457,9 +488,9 @@ impl App {
             self.rebuild_at = Some(Instant::now() + Duration::from_millis(500));
         }
         if self.cfg.lyrics.enabled && !old.lyrics.enabled { self.lyr_due = Some((Instant::now(), self.track_seen)); }
+        if !self.cfg.lyrics.enabled && old.lyrics.enabled { self.lyr = (0, Vec::new()); }
         let eff = self.effect();
         self.gpu.request_effect(&eff);
-        crate::info!("Configuration rechargée");
     }
 
     /// The island's size, position or screen changed: rebuild it with the current track.
@@ -502,11 +533,13 @@ impl App {
 
     /// Frame rate after the power settings.
     fn target_fps(&self) -> f32 {
-        let fps = self.cfg.general.fps.clamp(5, 144) as f32;
+        // 0 = the screen's refresh rate; never above it (frames it cannot show)
+        let hz = self.max_hz.max(30);
+        let fps = if self.cfg.general.fps == 0 { hz } else { self.cfg.general.fps.clamp(5, hz) } as f32;
         if !self.cfg.power.battery_saver { return fps; }
         match self.power {
             crate::power::Source::Mains => fps,
-            crate::power::Source::Battery => fps.min(self.cfg.power.battery_fps.clamp(5, 144) as f32),
+            crate::power::Source::Battery => fps.min(self.cfg.power.battery_fps.clamp(5, 240) as f32),
             crate::power::Source::Saver => fps.min(15.0),
         }
     }
@@ -582,6 +615,7 @@ impl App {
                 self.waiting_desktop = 1;
             }
         }
+        if ev & EV_DISPLAY != 0 { self.max_hz = crate::power::max_refresh(); }
         if ev & EV_DISPLAY != 0 && self.waiting_desktop == 0 {
             crate::info!("Recréation du fond animé (écrans modifiés)");
             self.destroy_screens();
@@ -594,6 +628,7 @@ impl App {
     fn step(&mut self) -> Duration {
         let ev = EVENTS.with(|c| c.replace(0));
         if ev != 0 { self.events(ev); }
+        if let Some(c) = crate::settings::take_changed().or_else(crate::settings::take_closed) { self.apply_cfg(c); }
         let now = Instant::now();
         if self.rebuild_at.map_or(false, |t| now >= t) { self.rebuild_at = None; self.create_screens(); }
         let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
@@ -686,6 +721,7 @@ impl App {
             let idle = !snap.playing && !self.astate.active();
             let k = 1.0 - (-dt / 0.6).exp();
             self.pal.lerp(&self.pal_target, k);
+            self.gpu.oled = self.cfg.general.oled;
             let key = self.gpu.current_effect();
             let (params, speed) = crate::render::effect_params(&self.cfg, &key);
             let show = self.cfg.lyrics.enabled && self.cfg.lyrics.on_wallpaper && self.lyr.0 == self.track_seen;
@@ -784,15 +820,17 @@ pub fn run() {
         let mut app = App {
             cfg, gpu, screens: Vec::new(), island, menu_pending: false, fake_lyrics: args.iter().any(|a| a == "--demo-lyrics"),
             frame_size: args.iter().position(|a| a == "--size").and_then(|i| args.get(i + 1))
-                .and_then(|v| v.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))), upd: Default::default(), next_update_check: now + Duration::from_secs(30), upd_notified: false, power: crate::power::source(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
+                .and_then(|v| v.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))), upd: Default::default(), next_update_check: now + Duration::from_secs(30), upd_notified: false, power: crate::power::source(), max_hz: crate::power::max_refresh(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
             lyr_slot: Arc::new(Mutex::new(None)), art_slot: Arc::new(Mutex::new(None)), art: None, lyr: (0, Vec::new()), lyr_due: None,
             pal: Palette::default(), pal_target: Palette::default(), cover_pal: None, track_seen: 0, last_playing: now, pending: None,
             tray, waiting_desktop: 0, rebuild_at: None, last: now, next_frame: now, next_card: now,
             next_watch: now + Duration::from_secs(2), stop, quit: false, monitors: Vec::new(), frames: 0, started: now,
         };
+        crate::info!("Rafraîchissement de l'écran : {} Hz, cible {} i/s", app.max_hz, app.target_fps());
         let eff = app.effect();
         app.gpu.set_effect(&eff);
         app.create_screens();
+        if args.iter().any(|a| a == "--settings") { crate::settings::open(&app.cfg, app_icon(), app.max_hz); }
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         // High-resolution waitable timer: steady 60 fps without raising the system timer resolution.
@@ -802,6 +840,7 @@ pub fn run() {
         'main: loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT { break 'main; }
+                if crate::settings::dialog_msg(&msg) { continue; }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

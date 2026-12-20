@@ -35,6 +35,13 @@ Tout se règle depuis l'icône de la zone de notification :
 
 Les modifications faites à la main dans `config.json` s'appliquent dans les 2 secondes, sans redémarrer.
 
+## Réglages
+
+Clic sur l'icône WallMusic (zone de notification) puis **Réglages…** : effet et ses réglages, intensité, vitesse, fluidité, couleurs, bulle musicale, paroles et options système. Chaque changement s'applique tout de suite sur le fond d'écran, qui sert d'aperçu, et il est enregistré dans `config.json`.
+
+- **Fluidité** : de 24 images/s jusqu'au maximum de l'écran (90, 120, 144, 165 Hz…), détecté automatiquement. Quand la musique est en pause, le fond ralentit à 20 images/s.
+- **Mode OLED** : le fond de la palette devient noir pur, les zones presque noires sont éteintes (pixels coupés) et toute l'image se décale lentement de quelques pixels pour éviter le marquage.
+
 ## Effets
 
 | Effet | Rendu |
@@ -70,7 +77,8 @@ Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoo
 | `general.active_effect` | `ribbon`, `lava`, `cover`, `vinyl`, `starfield`, `aurora`, `nebula`, `scope` |
 | `general.hd_covers` | Cherche la pochette en 1000 px sur Deezer puis iTunes (`true` par défaut) |
 | `general.wallpaper_mode` | `desktop` (derrière les icônes) ou `window` (fenêtre en arrière-plan) |
-| `general.intensity` / `general.fps` / `general.speed` | Force des réactions ; images par seconde ; vitesse de tous les effets |
+| `general.intensity` / `general.fps` / `general.speed` | Force des réactions ; images par seconde (`0` = maximum de l'écran) ; vitesse de tous les effets |
+| `general.oled` | Mode OLED : noirs purs et léger décalage anti-marquage |
 | `general.render_scale` | `auto`, ou de 0.25 à 1.0 : résolution interne des effets. Plus bas = moins de GPU |
 | `theme.mode` | `cover` (couleurs de la pochette), `preset` ou `fixed` |
 | `theme.preset` | `neon`, `sunset`, `ocean`, `pastel`, `forest`, `mono` |
