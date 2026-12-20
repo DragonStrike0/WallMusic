@@ -78,7 +78,7 @@ impl Default for Power {
 #[serde(default)]
 pub struct Updates {
     pub enabled: bool,
-    /// GitHub repository "owner/name" whose releases hold WallMusic.exe
+    /// GitHub repository "owner/name" whose releases hold WallMusic.exe (empty: the official one)
     pub repo: String,
 }
 impl Default for Updates {

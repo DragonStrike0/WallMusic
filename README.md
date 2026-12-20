@@ -9,6 +9,10 @@ WallMusic est un fond d'écran animé pour Windows 10/11 qui réagit à la musiq
 
 Le programme est écrit en Rust, avec Direct3D 11 pour les effets et Direct2D pour le texte et la bulle. Il tient en un seul `.exe` d'environ 0,7 Mo, sans rien à installer. Mesures à 60 images/s sur un écran 2880×1800 : environ 32 Mo de RAM et 6 à 15 % d'un cœur CPU.
 
+## Télécharger
+
+Prenez `WallMusic.exe` dans la dernière [Release](https://github.com/DragonStrike0/WallMusic/releases/latest), placez-le dans un dossier à vous et lancez-le. Son `config.json` est créé à côté au premier démarrage, et les versions suivantes s'installent depuis le menu de l'icône.
+
 ## Compiler et lancer
 
 Prérequis : [Rust](https://rustup.rs) (toolchain `x86_64-pc-windows-gnu` ou `msvc`).
@@ -85,7 +89,7 @@ Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoo
 | `power.battery_saver` / `power.battery_fps` | Sur batterie : images par seconde limitées (30 par défaut, 15 avec l'économiseur Windows) |
 | `power.pause_when` | Liste d'exe (ex. `["obs64.exe", "Resolve.exe"]`) qui mettent le fond en pause et cachent la bulle |
 | `power.pause_mode` | `foreground` (l'app est au premier plan) ou `running` (l'app est simplement lancée) |
-| `updates.enabled` / `updates.repo` | Mises à jour depuis les Releases GitHub du dépôt `propriétaire/nom` (vide = désactivé) |
+| `updates.enabled` / `updates.repo` | Mises à jour automatiques ; dépôt GitHub `propriétaire/nom` à suivre (vide = dépôt officiel) |
 | `text.*` | Polices et tailles. Les polices du dossier `Fonts` (ex. `Bonheur Royale`) sont disponibles |
 
 ## Bulle musicale
@@ -102,7 +106,7 @@ Au repos, c'est un fin trait aux couleurs de la pochette, accroché au bord de l
 
 ## Mises à jour
 
-Renseignez `updates.repo` (par ex. `"mon-compte/WallMusic"`) avec un dépôt GitHub dont les Releases contiennent `WallMusic.exe` et un tag de version (`v3.1.0`). WallMusic vérifie 30 secondes après le démarrage puis une fois par jour, et affiche une notification Windows si une version plus récente existe. « Installer la mise à jour » dans le menu la télécharge, remplace l'exe et redémarre.
+Les nouvelles versions sont publiées dans les [Releases](https://github.com/DragonStrike0/WallMusic/releases) du dépôt. Pour suivre un autre dépôt (un fork), renseignez `updates.repo` (`"compte/WallMusic"`) : ses Releases doivent contenir `WallMusic.exe` et un tag de version (`v3.1.0`). `updates.enabled: false` coupe la vérification. WallMusic vérifie 30 secondes après le démarrage puis une fois par jour, et affiche une notification Windows si une version plus récente existe. « Installer la mise à jour » dans le menu la télécharge, remplace l'exe et redémarre.
 
 ## Paroles
 

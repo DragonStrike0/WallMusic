@@ -7,6 +7,15 @@ use windows::Foundation::Uri;
 use windows::Storage::Streams::DataReader;
 use windows::Web::Http::HttpClient;
 
+/// Official releases, used when `updates.repo` is empty.
+pub const DEFAULT_REPO: &str = "DragonStrike0/WallMusic";
+
+/// Repository to check: the configured one, or the official one.
+pub fn repo(cfg: &crate::config::Config) -> String {
+    let r = cfg.updates.repo.trim();
+    if r.is_empty() { DEFAULT_REPO.to_string() } else { r.to_string() }
+}
+
 #[derive(Clone)]
 pub struct Release { pub version: String, pub url: String }
 

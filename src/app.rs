@@ -359,7 +359,7 @@ impl App {
                 add(m, 451, &format!("Pause quand « {app} » est au premier plan"), on);
             }
             sep();
-            if self.cfg.updates.enabled && !self.cfg.updates.repo.trim().is_empty() {
+            if self.cfg.updates.enabled {
                 let st = self.upd.lock().unwrap();
                 match (&st.latest, st.busy) {
                     (Some(r), false) => add(m, 460, &format!("Installer la mise à jour {}", r.version), false),
@@ -385,7 +385,7 @@ impl App {
             200..=249 if id - 200 < INTENSITIES.len() => { self.cfg.general.intensity = INTENSITIES[id - 200].1; self.save_cfg(); }
             300..=399 if id - 300 < FPS_CHOICES.len() => { self.cfg.general.fps = FPS_CHOICES[id - 300]; self.save_cfg(); }
             460 => { let r = self.upd.lock().unwrap().latest.clone(); if let Some(r) = r { crate::update::download(r, self.upd.clone()); } }
-            461 => crate::update::check(self.cfg.updates.repo.trim().to_string(), self.upd.clone()),
+            461 => crate::update::check(crate::update::repo(&self.cfg), self.upd.clone()),
             450 => { self.cfg.power.battery_saver = !self.cfg.power.battery_saver; self.save_cfg(); }
             451 => if let Some(app) = self.last_app.clone() {
                 let l = &mut self.cfg.power.pause_when;
@@ -510,8 +510,8 @@ impl App {
 
     /// Update check once a day (first one 30 s after start), notification, install when downloaded.
     fn check_updates(&mut self) {
-        let repo = self.cfg.updates.repo.trim().to_string();
-        if !self.cfg.updates.enabled || repo.is_empty() { return; }
+        if !self.cfg.updates.enabled { return; }
+        let repo = crate::update::repo(&self.cfg);
         let now = Instant::now();
         if now >= self.next_update_check {
             self.next_update_check = now + Duration::from_secs(24 * 3600);
