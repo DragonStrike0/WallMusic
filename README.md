@@ -42,12 +42,10 @@ Les modifications faites à la main dans `config.json` s'appliquent dans les 2 s
 | Rubans | Vagues lumineuses qui ondulent doucement avec la basse |
 | Lave | Bulles en mode écran ; la vitesse suit les médiums |
 | Pochette floutée | La pochette en fond, qui respire sur la basse |
-| Spectre circulaire | 16 bandes autour de la pochette, qui tourne |
+| Vinyle | La pochette en haute définition, imprimée sur un disque qui tourne à 33 tours sur une platine ; il ralentit puis s'arrête quand la musique est en pause |
 | Champ d'étoiles | Voyage spatial qui accélère sur les beats |
 | Aurore boréale | Rideaux de lumière qui s'ouvrent sur la basse |
 | Nébuleuse liquide | Fluide coloré par la palette, aux variations lentes |
-| Ondes | Un anneau part du centre à chaque beat (calé sur le tempo quand il est détecté) |
-| Synthwave | Grille en perspective qui défile au tempo, soleil rayé qui pulse sur la basse |
 | Oscilloscope néon | La vraie forme d'onde du son, avec halo |
 
 Chaque effet a ses réglages dans `config.json` (section `effects`), tous facultatifs, plus `speed` pour sa vitesse :
@@ -57,12 +55,10 @@ Chaque effet a ses réglages dans `config.json` (section `effects`), tous facult
 | `ribbon` | `count` (15), `amplitude` (1), `width` (1) |
 | `lava` | `size` (1), `glow` (1) |
 | `cover` | `zoom` (1), `vignette` (1) |
-| `spectrum` | `radius` (1), `bars` (1) |
+| `vinyl` | `size` (1), `sheen` (1, reflets du disque) |
 | `starfield` | `density` (1), `size` (1) |
 | `aurora` | `bands` (3), `brightness` (1) |
 | `nebula` | `zoom` (1), `swirl` (1), `brightness` (1) |
-| `waves` | `thickness` (1), `orb` (1) |
-| `synthwave` | `sun` (1), `grid` (1) |
 | `scope` | `thickness` (1), `height` (1) |
 
 Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoom": 1.8 } }`.
@@ -71,7 +67,8 @@ Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoo
 
 | Clé | Rôle |
 |---|---|
-| `general.active_effect` | `ribbon`, `lava`, `cover`, `spectrum`, `starfield`, `aurora`, `nebula`, `waves`, `synthwave`, `scope` |
+| `general.active_effect` | `ribbon`, `lava`, `cover`, `vinyl`, `starfield`, `aurora`, `nebula`, `scope` |
+| `general.hd_covers` | Cherche la pochette en 1000 px sur Deezer puis iTunes (`true` par défaut) |
 | `general.wallpaper_mode` | `desktop` (derrière les icônes) ou `window` (fenêtre en arrière-plan) |
 | `general.intensity` / `general.fps` / `general.speed` | Force des réactions ; images par seconde ; vitesse de tous les effets |
 | `general.render_scale` | `auto`, ou de 0.25 à 1.0 : résolution interne des effets. Plus bas = moins de GPU |
@@ -112,6 +109,8 @@ Les nouvelles versions sont publiées dans les [Releases](https://github.com/Dra
 
 Les paroles viennent de [LRCLIB](https://lrclib.net), un service gratuit et sans clé. Seuls le titre, l'artiste et la durée du morceau y sont envoyés. Pour couper la fonction, décochez « Paroles » dans le menu.
 
+Les lecteurs ne fournissent qu'une petite miniature de la pochette (souvent 300 px). WallMusic la cherche donc en 1000 px sur Deezer, puis sur iTunes, en n'envoyant que le titre et l'artiste. `general.hd_covers: false` coupe cette recherche.
+
 Sur le fond d'écran, l'affichage s'inspire de Spotify : plusieurs lignes en gras, la ligne chantée en blanc et un peu plus grande, les autres atténuées, avec un défilement doux d'une ligne à l'autre. Tant que des paroles sont affichées, l'image passe en pleine résolution pour que le texte reste net (environ 30 Mo de plus), puis revient à la résolution réduite.
 
 ## Structure
@@ -124,6 +123,7 @@ src/
   fft.rs         FFT radix-2
   media.rs       session média Windows (titre, pochette, position, commandes)
   lyrics.rs      paroles synchronisées (LRCLIB)
+  artwork.rs     pochettes haute définition (Deezer, iTunes)
   image.rs       décodage de la pochette (WIC), flou, palette
   render.rs      rendu Direct3D 11 + paroles Direct2D
   shaders/       effets en HLSL

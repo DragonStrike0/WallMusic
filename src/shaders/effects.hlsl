@@ -13,7 +13,7 @@ cbuffer Globals : register(b0)
     float4 wave[128];                                  // .x: oscilloscope waveform, about -1..1
 };
 
-Texture2D tex_cover : register(t0);   // sharp cover (spectrum)
+Texture2D tex_cover : register(t0);   // sharp cover, mipmapped (vinyl)
 Texture2D tex_blur  : register(t1);   // blurred cover (cover effect)
 Texture2D tex_snap  : register(t2);   // last frame of the previous track/effect (transition)
 SamplerState smp : register(s0);
@@ -127,58 +127,107 @@ float4 ps_cover(float4 pos : SV_Position) : SV_Target
     return float4(col, 1);
 }
 
-// ---------------------------------------------------------------- Spectre circulaire
-float band(float x)   // x in 0..15, interpolated
+// ---------------------------------------------------------------- Vinyle (picture disc on a turntable)
+float2 rot2(float2 p, float a) { float c = cos(a), s = sin(a); return float2(p.x * c - p.y * s, p.x * s + p.y * c); }
+float sd_capsule(float2 p, float2 a, float2 b, float r)
 {
-    int j = (int)floor(x);
-    float f = x - j;
-    return lerp(spec[j].x, spec[min(j + 1, 15)].x, f);
+    float2 pa = p - a, ba = b - a;
+    float h = saturate(dot(pa, ba) / dot(ba, ba));
+    return length(pa - ba * h) - r;
+}
+// Tonearm distance field: arm, headshell, counterweight and pivot. Returns (distance, part: 0 arm, 1 dark).
+float2 tonearm(float2 p, float2 piv, float2 tip, float m)
+{
+    float2 dir = normalize(tip - piv);
+    float d = sd_capsule(p, piv, tip, m * 0.0055);
+    float2 q = rot2(p - tip, -atan2(dir.y, dir.x));
+    float2 hs = abs(q - float2(m * 0.028, 0)) - float2(m * 0.032, m * 0.014);
+    float head = length(max(hs, 0)) + min(max(hs.x, hs.y), 0) - m * 0.004;
+    float cw = sd_capsule(p, piv - dir * m * 0.035, piv - dir * m * 0.085, m * 0.02);
+    float base = length(p - piv) - m * 0.034;
+    float dark = min(head, cw);
+    float metal = min(d, base);
+    return float2(min(metal, dark), dark < metal ? 1.0 : 0.0);
 }
 
-float4 ps_spectrum(float4 pos : SV_Position) : SV_Target
+float4 ps_vinyl(float4 pos : SV_Position) : SV_Target
 {
+    float m = min(res.x, res.y);
     float2 c = res * 0.5;
     float2 d = pos.xy - c;
     float r = length(d);
-    float R = min(res.x, res.y) * 0.15 * p0.x;
-    float3 col = c_bg.rgb;
-    // glow
-    float g = saturate(1.0 - r / (R * (3.0 + bass)));
-    col = over(col, c_accent.rgb, g * (60.0 + 90.0 * bass) / 255.0);
+    float Rp = m * 0.40 * p0.x;                    // platter
+    float Rr = Rp * 0.94;                          // record
+    float a = atan2(d.y, d.x);
+    float spin = extra.x * PI / 180.0;
 
-    // bars: 96 around the ring, 16 bands mirrored in 4 quadrants
-    const float BARS = 96.0;
-    float a = atan2(d.x, -d.y) / (2.0 * PI);        // 0 at top, clockwise
-    a = frac(a - angle / 360.0);
-    float slot = a * BARS;
-    float idx = floor(slot);
-    float k = fmod(idx, BARS / 2.0);
-    if (k >= BARS / 4.0) k = BARS / 2.0 - 1.0 - k;
-    float v = band(k / (BARS / 4.0 - 1.0) * 15.0);
-    float r0 = R * (1.08 + 0.06 * pulse);
-    float len = 6.0 + v * R * 1.1 * p0.y;
-    float across = abs(frac(slot) - 0.5) * (2.0 * PI * r / BARS);  // distance from bar centre line (px)
-    float bw = max(1.5, 2.0 * PI * r0 / BARS * 0.55) * 0.5;
-    float aa = 1.0;
-    float inBar = (1.0 - smoothstep(bw - aa, bw + aa, across)) * smoothstep(r0 - aa, r0 + aa, r) * (1.0 - smoothstep(r0 + len - aa, r0 + len + aa, r));
-    float t = idx / BARS;
-    float kk = abs(t - 0.5) * 2.0;
-    col = over(col, lerp(c_accent.rgb, c_high.rgb, kk), inBar * (150.0 + 105.0 * v) / 255.0);
+    // background: the blurred cover, dark, vignetted, breathing a little with the bass
+    float3 bgc = cover_ok > 0.5 ? tex_blur.Sample(smp, pos.xy / res).rgb : c_bg.rgb;
+    float3 col = lerp(c_bg.rgb, bgc, 0.6) * 0.42;
+    col *= 1.0 - 0.6 * smoothstep(0.25, 1.05, length(d / res.y));
+    col += c_accent.rgb * (0.05 + 0.10 * bass_s) * saturate(1.0 - r / (Rp * 2.3));
 
-    // cover in the centre, slowly rotating
-    float s = 1.0 + 0.04 * pulse;
-    if (r < R * s)
+    // soft shadows of the platter and of the arm
+    float2 so = float2(m * 0.010, m * 0.018);
+    col *= 1.0 - 0.6 * (1.0 - smoothstep(Rp * 0.94, Rp * 1.14, length(d - so)));
+    float2 piv = c + float2(Rp * 1.12, -Rp * 0.80);
+    float2 tip = c + float2(Rr * 0.50, -Rr * 0.36);
+    float2 armS = tonearm(pos.xy - so * 1.4, piv, tip, m);
+    float armShadow = 1.0 - smoothstep(-m * 0.004, m * 0.02, armS.x);
+
+    // platter: dark aluminium with the strobe dots on the rim, turning with the record
+    float plat = 1.0 - smoothstep(Rp - 1.0, Rp + 1.0, r);
+    if (plat > 0.0)
     {
-        float ca = cos(extra.x * PI / 180.0), sa = sin(extra.x * PI / 180.0);
-        float2 p = d / (R * s);
-        float2 uv = float2(p.x * ca + p.y * sa, -p.x * sa + p.y * ca) * 0.5 + 0.5;
-        float3 cov = cover_ok > 0.5 ? tex_cover.Sample(smp, uv).rgb : c_main.rgb;
-        float edge = 1.0 - smoothstep(R * s - 1.5, R * s, r);
-        col = over(col, cov, edge);
+        float spec = pow(abs(cos(a - 0.8)), 8.0);
+        float3 metal = float3(0.30, 0.31, 0.33) * (0.85 + 0.15 * sin(r * 0.7)) + spec * 0.22;
+        float dots = abs(frac((a - spin) / (2.0 * PI) * 180.0) - 0.5);
+        float rim = smoothstep(Rp * 0.965, Rp * 0.97, r) * (1.0 - smoothstep(Rp * 0.988, Rp * 0.993, r));
+        metal = lerp(metal, metal * 0.35, rim * (1.0 - smoothstep(0.18, 0.28, dots)));
+        metal *= lerp(1.0, 0.8, 1.0 - smoothstep(Rp * 0.995, Rp, r));   // bevel
+        col = lerp(col, metal, plat);
     }
-    float ring = 1.0 - smoothstep(1.0, 2.5, abs(r - (R + 2.0)));
-    col = over(col, float3(1, 1, 1), ring * (60.0 + 120.0 * pulse) / 255.0);
-    return float4(col, 1);
+
+    // record: the cover printed on a picture disc under clear vinyl, black lead-in at the edge
+    float disc = 1.0 - smoothstep(Rr - 1.0, Rr + 1.0, r);
+    if (disc > 0.0)
+    {
+        float rn = r / Rr;
+        float2 q = rot2(d, -spin) / (Rr * 0.955);       // turning disc coordinates
+        float3 cov = cover_ok > 0.5 ? tex_cover.Sample(smp, q * 0.5 + 0.5).rgb : lerp(c_main.rgb, c_accent.rgb, 0.5 + 0.5 * q.y);
+        float art = 1.0 - smoothstep(0.952, 0.958, rn);
+        float3 vin = lerp(float3(0.025, 0.025, 0.028), cov * (1.0 + 0.06 * pulse), art);
+        // fine grooves (constant in screen pixels so they never alias), track gaps, run-out area
+        float groove = 0.5 + 0.5 * sin(r * 1.35);
+        float gaps = 0.0;
+        [unroll] for (int i = 0; i < 4; i++) { float g = 0.50 + i * 0.12; gaps += 1.0 - smoothstep(0.0, 0.0045, abs(rn - g)); }
+        float grooved = smoothstep(0.30, 0.31, rn);
+        vin *= 1.0 - (0.06 * groove * grooved + 0.25 * gaps) * lerp(1.0, 0.5, art);
+        // anisotropic sheen: two opposite wedges of light that stay put while the disc turns
+        float wedge = pow(abs(cos(a + 0.75)), 26.0) + 0.35 * pow(abs(cos(a + 0.75)), 4.0);
+        float sheen = wedge * grooved * (0.55 + 0.45 * groove) * (0.10 + 0.22 * smoothstep(0.3, 0.95, rn)) * p0.y;
+        vin += sheen * lerp(0.9, 0.7, art);
+        // clear vinyl gloss and the darker edge
+        vin = lerp(vin, vin * 0.7, smoothstep(0.985, 1.0, rn));
+        // centre: clear ring, then the spindle
+        vin = lerp(vin, vin * 0.82, 1.0 - smoothstep(0.075, 0.08, rn));
+        float sp = 1.0 - smoothstep(Rr * 0.016 - 1.0, Rr * 0.016 + 1.0, r);
+        float3 steel = float3(0.78, 0.79, 0.82) * (0.7 + 0.3 * saturate(-d.y / (Rr * 0.016)));
+        vin = lerp(vin, steel, sp);
+        col = lerp(col, vin, disc);
+    }
+    col *= 1.0 - 0.45 * armShadow;
+
+    // tonearm
+    float2 arm = tonearm(pos.xy, piv, tip, m);
+    float armA = 1.0 - smoothstep(-1.0, 1.0, arm.x);
+    if (armA > 0.0)
+    {
+        float lit = 0.75 + 0.25 * saturate(1.0 - abs(arm.x) / (m * 0.006));
+        float3 armC = arm.y > 0.5 ? float3(0.07, 0.07, 0.08) * (1.2 + 0.4 * lit) : float3(0.74, 0.75, 0.78) * lit;
+        col = lerp(col, armC, armA);
+    }
+    return float4(saturate(col), 1);
 }
 
 // ---------------------------------------------------------------- Champ d'étoiles
@@ -259,71 +308,6 @@ float4 ps_nebula(float4 pos : SV_Position) : SV_Target
     return float4(col, 1);
 }
 
-// ---------------------------------------------------------------- Ondes (a ring on each beat)
-float4 ps_waves(float4 pos : SV_Position) : SV_Target
-{
-    float2 q = (pos.xy - res * 0.5) / res.y * 1080.0;   // centred, reference px
-    float r = length(q);
-    float2 dir = q / max(r, 1e-3);
-    float3 col = lerp(c_main.rgb * 0.35, c_bg.rgb, saturate(r / 900.0));
-    // central orb breathing with the bass
-    float R0 = (60.0 + 45.0 * bass_s + 15.0 * pulse) * p0.y;
-    col = over(col, c_main.rgb, saturate(1.0 - r / max(R0 * 3.5, 1.0)) * 0.5);
-    col = over(col, c_high.rgb, (1.0 - smoothstep(R0 - 1.5, R0 + 1.5, r)) * 0.9 * step(0.01, p0.y));
-    [unroll] for (int i = 0; i < 6; i++)
-    {
-        float a = blobs[i].y;
-        if (a <= 0.002) continue;
-        // slightly liquid edge
-        float rr = blobs[i].x + 14.0 * (noise(dir * 2.5 + float2(i * 7.1, blobs[i].x * 0.004)) - 0.5);
-        float w = (2.5 + blobs[i].x * 0.012) * p0.x;
-        float d = abs(r - rr);
-        float core = exp(-d * d / (w * w));
-        float halo = exp(-d / (w * 7.0));
-        col += lerp(c_accent.rgb, c_high.rgb, core * 0.6) * a * (core + 0.3 * halo);
-    }
-    col *= 1.0 - 0.45 * saturate(r / 1500.0);
-    return float4(col, 1);
-}
-
-// ---------------------------------------------------------------- Synthwave (grid on the tempo)
-float4 ps_synthwave(float4 pos : SV_Position) : SV_Target
-{
-    float2 uv = pos.xy / res;
-    float aspect = res.x / res.y;
-    const float hz = 0.6;                          // horizon
-    // floor grid (computed everywhere: derivatives must stay out of branches)
-    float y = max(uv.y - hz, 1e-3);
-    float z = 0.11 / y;                            // depth
-    float2 g = float2((uv.x - 0.5) * aspect * z * 2.2, z + time * 1.1);
-    float2 f = 0.5 - abs(frac(g) - 0.5);           // distance to the nearest line, in cells
-    float2 fw = fwidth(g) * 1.2;
-    float2 l = 1.0 - smoothstep(fw * 0.5, fw * 1.6, f);
-    float fade = saturate(1.0 - z / 9.0);
-    float3 ground = c_shadow.rgb * 0.15 + c_main.rgb * 0.06;
-    ground += lerp(c_accent.rgb, c_high.rgb, 0.35 * pulse) * max(l.x, l.y) * fade * (0.7 + 0.6 * pulse) * p0.y;
-    ground += c_accent.rgb * exp(-(uv.y - hz) * 30.0) * 0.45;
-
-    // sky + striped sun + mountains
-    float t = saturate(uv.y / hz);
-    float3 sky = lerp(c_bg.rgb * 0.6, lerp(c_main.rgb, c_accent.rgb, 0.55), t * t);
-    float2 sc = float2(0.5, hz - 0.16 * p0.x);
-    float SR = 0.21 * p0.x * (1.0 + 0.04 * pulse);
-    float rs = length((uv - sc) * float2(aspect, 1.0));
-    float sy = (uv.y - (sc.y - SR)) / (2.0 * SR); // 0 at the top of the sun, 1 at the bottom
-    float stripe = 1.0;
-    if (sy > 0.45) { float k = frac(sy * 11.0 - time * 0.4); stripe = step((sy - 0.45) * 0.85, k); }
-    float3 sun = lerp(c_high.rgb, c_accent.rgb, saturate(sy * 1.1));
-    sky += c_accent.rgb * exp(-max(rs - SR, 0.0) * 7.0) * (0.3 + 0.35 * bass_s);
-    sky = lerp(sky, sun, (1.0 - smoothstep(SR - 0.0015, SR + 0.0015, rs)) * stripe);
-    float ridge = hz - (0.025 + 0.07 * fbm(float2(uv.x * aspect * 2.5, 3.7)) * (0.6 + 0.4 * abs(uv.x - 0.5) * 2.0));
-    sky = lerp(sky, c_bg.rgb * 0.35, smoothstep(ridge - 0.001, ridge + 0.001, uv.y) * 0.95);
-
-    float3 col = uv.y < hz ? sky : ground;
-    col += c_accent.rgb * exp(-abs(uv.y - hz) * 220.0) * 0.9; // horizon line
-    return float4(col, 1);
-}
-
 // ---------------------------------------------------------------- Oscilloscope néon
 float wave_at(float x)
 {
@@ -368,7 +352,7 @@ float4 ps_scope(float4 pos : SV_Position) : SV_Target
 float4 ps_blend(float4 pos : SV_Position) : SV_Target
 {
     float a = trans * trans * (3.0 - 2.0 * trans);
-    return float4(tex_snap.Load(int3(pos.xy, 0)).rgb, a);
+    return float4(tex_snap.Sample(smp, pos.xy / res).rgb, a);  // the snapshot may have another size
 }
 
 // ---------------------------------------------------------------- Upscale of the effect to screen resolution

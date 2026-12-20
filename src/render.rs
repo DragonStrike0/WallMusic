@@ -15,16 +15,14 @@ use windows::Win32::System::LibraryLoader::*;
 
 const HLSL: &str = include_str!("shaders/effects.hlsl");
 
-pub const EFFECTS: [(&str, &str); 10] = [
+pub const EFFECTS: [(&str, &str); 8] = [
     ("ribbon", "Rubans"),
     ("lava", "Lave"),
     ("cover", "Pochette floutée"),
-    ("spectrum", "Spectre circulaire"),
+    ("vinyl", "Vinyle (pochette HD)"),
     ("starfield", "Champ d'étoiles"),
     ("aurora", "Aurore boréale"),
     ("nebula", "Nébuleuse liquide"),
-    ("waves", "Ondes (au beat)"),
-    ("synthwave", "Synthwave (au tempo)"),
     ("scope", "Oscilloscope néon"),
 ];
 
@@ -45,16 +43,14 @@ struct Globals {
 
 /// Per-effect settings in config.json "effects": (name, default, min, max), sent to the shader in this
 /// order (p0.xyzw, p1.xyzw). Every effect also takes "speed" (animation speed, with general.speed).
-pub const EFFECT_PARAMS: [(&str, &[(&str, f32, f32, f32)]); 10] = [
+pub const EFFECT_PARAMS: [(&str, &[(&str, f32, f32, f32)]); 8] = [
     ("ribbon", &[("count", 15.0, 3.0, 15.0), ("amplitude", 1.0, 0.2, 2.0), ("width", 1.0, 0.3, 2.0)]),
     ("lava", &[("size", 1.0, 0.4, 2.0), ("glow", 1.0, 0.3, 2.0)]),
     ("cover", &[("zoom", 1.0, 1.0, 2.0), ("vignette", 1.0, 0.0, 2.0)]),
-    ("spectrum", &[("radius", 1.0, 0.5, 2.0), ("bars", 1.0, 0.3, 2.0)]),
+    ("vinyl", &[("size", 1.0, 0.6, 1.2), ("sheen", 1.0, 0.0, 2.0)]),
     ("starfield", &[("density", 1.0, 0.3, 2.0), ("size", 1.0, 0.5, 2.0)]),
     ("aurora", &[("bands", 3.0, 1.0, 3.0), ("brightness", 1.0, 0.3, 2.0)]),
     ("nebula", &[("zoom", 1.0, 0.4, 3.0), ("swirl", 1.0, 0.2, 2.0), ("brightness", 1.0, 0.4, 1.6)]),
-    ("waves", &[("thickness", 1.0, 0.3, 3.0), ("orb", 1.0, 0.0, 2.0)]),
-    ("synthwave", &[("sun", 1.0, 0.4, 1.6), ("grid", 1.0, 0.3, 2.0)]),
     ("scope", &[("thickness", 1.0, 0.3, 3.0), ("height", 1.0, 0.3, 1.6)]),
 ];
 
@@ -176,12 +172,14 @@ pub struct EffectState {
     pub star_z: f32,
     pub star_speed: f32,
     blobs: Vec<[f32; 5]>, // x, y, r, dx, dy (reference px)
-    rings: Vec<[f32; 2]>, // waves: age (s), strength
-    last_pulse: f32,
-    idle_ring: f32,
+    /// Vinyl: true while the player plays (the platter spins up and down)
+    pub playing: bool,
+    /// Vinyl: turns per second now
+    spin: f32,
 }
 
-const RING_LIFE: f32 = 3.2;
+/// Side of the sharp cover texture (px)
+const COVER_PX: u32 = 1024;
 
 fn rgba(c: [f32; 3]) -> [f32; 4] { [c[0], c[1], c[2], 1.0] }
 
@@ -301,13 +299,39 @@ impl Gpu {
         }
     }
 
+    /// High-resolution cover found online for the current track: replaces the sharp cover only.
+    pub fn set_cover_hd(&mut self, data: &[u8]) {
+        if let Some(img) = image::decode_square(data, COVER_PX) {
+            if let Some(t) = self.texture_mips(&img) { self.cover = Some(t); }
+        }
+    }
+
+    /// Texture with its mip chain, so a big cover stays smooth when it is drawn small.
+    fn texture_mips(&self, img: &image::Image) -> Option<ID3D11ShaderResourceView> {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC { Width: img.w, Height: img.h, MipLevels: 0, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32, ..Default::default() };
+            let mut tex = None;
+            if self.device.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() { return self.texture(img); }
+            let tex = tex.unwrap();
+            self.ctx.UpdateSubresource(&tex, 0, None, img.px.as_ptr() as _, img.w * 4, 0);
+            let mut srv = None;
+            self.device.CreateShaderResourceView(&tex, None, Some(&mut srv)).ok()?;
+            let srv = srv?;
+            self.ctx.GenerateMips(&srv);
+            Some(srv)
+        }
+    }
+
     /// New track: upload the sharp + blurred cover. Returns the palette taken from it.
     pub fn set_cover(&mut self, data: Option<&[u8]>) -> Option<Palette> {
         self.cover = None;
         self.cover_blur = None;
         let data = data?;
-        let sharp = image::decode_square(data, 256)?;
-        self.cover = self.texture(&sharp);
+        let sharp = image::decode_square(data, COVER_PX)?;
+        self.cover = self.texture_mips(&sharp);
         drop(sharp);
         let mut small = image::decode_square(data, 64)?;
         let pal = image::palette(&small);
@@ -366,8 +390,8 @@ impl Gpu {
             }
         }
         s.full = full;
-        // The scene texture is only needed when the back buffer is bigger than the effect.
-        s.scene = if full && (bw != s.w || bh != s.h) { self.make_scene(s.w, s.h) } else { None };
+        // The scene texture (effect resolution, upscaled) is made by render() when it is needed.
+        s.scene = None;
     }
 
     fn make_scene(&self, w: u32, h: u32) -> Option<Scene> {
@@ -390,8 +414,14 @@ impl Gpu {
                   params: [f32; 8], lyrics: Option<LyricsFrame>, dt: f32) {
         let Some((_, ps)) = self.ps.clone() else { return };
         // Full-resolution back buffer while lyrics are on screen (crisp text), effect resolution otherwise.
-        let want_full = lyrics.as_ref().map_or(false, |l| !l.lines.is_empty()) || s.lyrics.visible();
+        // The vinyl is always drawn at screen resolution: the cover must stay sharp.
+        let hq = self.ps.as_ref().map_or(false, |(k, _)| k == "vinyl");
+        let want_full = hq || lyrics.as_ref().map_or(false, |l| !l.lines.is_empty()) || s.lyrics.visible();
         self.set_full(s, want_full);
+        let hq = hq && s.full;
+        if hq { s.scene = None; }
+        else if s.full && s.scene.is_none() && (s.sw != s.w || s.sh != s.h) { s.scene = self.make_scene(s.w, s.h); }
+        let (rw, rh) = if hq { (s.sw, s.sh) } else { (s.w, s.h) };
         let Some(back) = s.back.as_ref() else { return };
         let (scene_rtv, scene_tex) = match &s.scene {
             Some(sc) => (sc.rtv.clone(), sc.tex.clone()),
@@ -400,7 +430,7 @@ impl Gpu {
 
         let k = intensity;
         let mut g = Globals {
-            res: [s.w as f32, s.h as f32], time: st.time, trans: s.trans,
+            res: [rw as f32, rh as f32], time: st.time, trans: s.trans,
             bass: (audio.bass * k).min(1.0), mid: (audio.mid * k).min(1.0), treble: (audio.treble * k).min(1.0), level: (audio.level * k).min(1.0),
             bass_s: (audio.bass_s * k).min(1.0), mid_s: (audio.mid_s * k).min(1.0), pulse: (audio.pulse() * k).min(1.0), beat: (audio.beat * k).min(1.0),
             energy: audio.energy, mood: audio.mood(), cover_ok: if self.cover.is_some() { 1.0 } else { 0.0 }, angle: st.angle,
@@ -411,17 +441,12 @@ impl Gpu {
         };
         for i in 0..N_BANDS { g.spec[i][0] = (audio.spectrum[i] * k).min(1.0); }
         for (i, b) in st.blobs.iter().enumerate().take(6) { g.blobs[i] = [b[0], b[1], b[2], 0.0]; }
-        // waves: ring radius (reference px), alpha
-        for (i, r) in st.rings.iter().enumerate().take(6) {
-            let life = (1.0 - r[0] / RING_LIFE).max(0.0);
-            g.blobs[i] = [r[0] * 420.0 + 40.0 * r[0].sqrt(), r[1] * life.powf(1.3), 0.0, 0.0];
-        }
         for i in 0..crate::audio::WAVE_N { g.wave[i / 32][i % 32][0] = audio.wave[i / 4][i % 4]; }
         unsafe {
             let c = self.ctx.clone();
             c.UpdateSubresource(&self.cb, 0, None, &g as *const _ as _, 0, 0);
             c.OMSetRenderTargets(Some(&[Some(scene_rtv.clone())]), None);
-            c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: s.w as f32, Height: s.h as f32, MaxDepth: 1.0, ..Default::default() }]));
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: rw as f32, Height: rh as f32, MaxDepth: 1.0, ..Default::default() }]));
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.VSSetShader(&self.vs, None);
             c.PSSetShader(&ps, None);
@@ -503,36 +528,19 @@ impl EffectState {
             "nebula" => self.time += dt * mood * (1.0 + 0.3 * a.mid_s),
             "aurora" => self.time += dt * mood * (1.0 + 0.6 * a.mid_s),
             "cover" => self.time += dt * 0.5 * mood,
-            "spectrum" => {
-                self.angle = (self.angle + dt * 7.5 * mood * (1.0 + a.mid)) % 360.0;
-                self.cover_angle = (self.cover_angle + dt * 2.5 * mood) % 360.0;
+            "vinyl" => {
+                // 33 1/3 rpm, with the inertia of a real platter when it starts and stops
+                let target = if self.playing { 100.0 / 3.0 / 60.0 } else { 0.0 };
+                let tau = if self.playing { 0.6 } else { 1.4 };
+                self.spin += (target - self.spin) * (1.0 - (-dt / tau).exp());
+                self.cover_angle = (self.cover_angle + dt * self.spin * 360.0) % 360.0;
             }
             "starfield" => {
                 let target = (0.003 * mood + 0.012 * a.bass + 0.03 * a.beat) * 50.0 * 0.12;
                 self.star_speed += (target - self.star_speed) * (1.0 - (-dt / 0.13).exp());
                 self.star_z = (self.star_z + dt * self.star_speed) % 1.0;
             }
-            "waves" => {
-                // a ring on each beat (tempo-locked pulse), a slow one now and then when it's quiet
-                let p = a.pulse();
-                self.idle_ring += dt;
-                let hit = p - self.last_pulse > 0.35;
-                if hit || self.idle_ring > if a.active() { 2.6 } else { 1.5 } {
-                    let strength = if hit { 0.6 + 0.4 * a.bass.max(p) } else { 0.5 };
-                    if self.rings.len() >= 6 { self.rings.remove(0); }
-                    self.rings.push([0.0, strength]);
-                    self.idle_ring = 0.0;
-                }
-                self.last_pulse = p;
-                for r in &mut self.rings { r[0] += dt; }
-                self.rings.retain(|r| r[0] < RING_LIFE);
-            }
             "scope" => self.time += dt,
-            "synthwave" => {
-                // the grid scrolls on the tempo when it is known
-                let beat = if a.bpm > 0.0 { a.bpm / 120.0 } else { 0.8 };
-                self.time += dt * beat * (0.7 + 0.6 * a.bass_s);
-            }
             "lava" => {
                 let (w, h) = (1080.0 * aspect, 1080.0);
                 if self.blobs.is_empty() {

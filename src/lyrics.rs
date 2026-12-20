@@ -42,7 +42,7 @@ fn has_word(s: &str, words: &[&str]) -> bool {
 }
 
 /// Removes "(Official Video)"-like groups and "feat. X".
-fn clean_title(t: &str) -> String {
+pub fn clean_title(t: &str) -> String {
     let mut s = String::new();
     let mut depth = 0;
     let mut group = String::new();
@@ -68,7 +68,7 @@ fn clean_title(t: &str) -> String {
     s.trim().trim_matches('-').trim().to_string()
 }
 
-fn main_artist(a: &str) -> String {
+pub fn main_artist(a: &str) -> String {
     let l = a.to_lowercase();
     let mut cut = a.len();
     for pat in [",", " & ", " x ", " feat. ", " feat ", " ft. ", " ft "] {
@@ -106,7 +106,7 @@ pub fn candidates(title: &str, artist: &str) -> Vec<(String, String)> {
     uniq
 }
 
-fn enc(s: &str) -> String {
+pub fn enc(s: &str) -> String {
     s.bytes().map(|b| match b {
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
         _ => format!("%{b:02X}"),

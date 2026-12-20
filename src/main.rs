@@ -1,6 +1,7 @@
 // WallMusic: a live wallpaper that follows the music playing on Windows.
 #![windows_subsystem = "windows"]
 mod app;
+mod artwork;
 mod audio;
 mod autostart;
 mod config;

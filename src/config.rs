@@ -14,11 +14,13 @@ pub struct General {
     pub render_scale: serde_json::Value, // "auto" or 0.25..1.0
     /// Animation speed of every effect (multiplies the effect's own "speed")
     pub speed: f32,
+    /// Look the cover up online in high resolution (title and artist are sent to Deezer / iTunes)
+    pub hd_covers: bool,
 }
 impl Default for General {
     fn default() -> Self {
         Self { active_effect: "ribbon".into(), wallpaper_mode: "desktop".into(), intensity: 1.0, fps: 30,
-               render_scale: serde_json::Value::String("auto".into()), speed: 1.0 }
+               render_scale: serde_json::Value::String("auto".into()), speed: 1.0, hd_covers: true }
     }
 }
 
@@ -169,7 +171,11 @@ impl Config {
     }
 
     pub fn effect_key(&self) -> &str {
-        if self.general.active_effect == "ribbons" { "ribbon" } else { &self.general.active_effect }
+        match self.general.active_effect.as_str() {
+            "ribbons" => "ribbon",
+            "spectrum" => "vinyl", // replaced by the vinyl in 3.2
+            k => k,
+        }
     }
 
     pub fn render_scale(&self, w: i32, h: i32) -> f32 {

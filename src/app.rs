@@ -70,6 +70,9 @@ struct App {
     media: media::Shared,
     cmd: Sender<Cmd>,
     lyr_slot: lyrics::Shared,
+    art_slot: crate::artwork::Shared,
+    /// HD cover of the current track, waiting for the track transition to end
+    art: Option<Vec<u8>>,
     lyr: (u64, lyrics::Lines),
     lyr_due: Option<(Instant, u64)>,
     pal: Palette,
@@ -612,6 +615,10 @@ impl App {
                     title: snap.title.clone(), artist: snap.artist.clone(), app: snap.app.clone(), at: crate::history::now() });
             }
             self.lyr = (snap.track_id, Vec::new());
+            self.art = None;
+            if self.cfg.general.hd_covers && snap.has_session && !snap.title.is_empty() && snap.title != "En attente" {
+                crate::artwork::fetch(self.art_slot.clone(), snap.track_id, snap.title.clone(), snap.artist.clone());
+            }
             if self.cfg.lyrics.enabled && !snap.title.is_empty() {
                 self.lyr_due = Some((now + Duration::from_millis(1200), snap.track_id)); // let the duration arrive
             }
@@ -621,6 +628,15 @@ impl App {
             if now >= t {
                 self.lyr_due = None;
                 if id == self.track_seen { lyrics::fetch(self.lyr_slot.clone(), id, snap.title.clone(), snap.artist.clone(), snap.dur); }
+            }
+        }
+        if let Some((id, bytes)) = self.art_slot.lock().unwrap().take() {
+            if id == self.track_seen { self.art = Some(bytes); }
+        }
+        if self.pending.is_none() {
+            if let Some(b) = self.art.take() {
+                self.gpu.set_cover_hd(&b);
+                self.island.set_cover(Some(&b));
             }
         }
         if let Some((id, lines)) = self.lyr_slot.lock().unwrap().take() {
@@ -679,6 +695,7 @@ impl App {
             for s in self.screens.iter_mut().filter(|_| !self.paused) {
                 if desktop::foreground_covers(&s.rect, &own) { continue; } // hidden: don't draw at all
                 let aspect = s.surf.w as f32 / s.surf.h as f32;
+                s.fx.playing = snap.playing;
                 s.fx.update(&key, fdt.max(dt) * speed, &self.astate, aspect);
                 if s.surf.trans > 0.0 { s.surf.trans = (s.surf.trans - fdt.max(dt) / 0.8).max(0.0); }
                 let frame = show.then(|| LyricsFrame { id: self.lyr.0, lines: &self.lyr.1, cur: cur_idx,
@@ -768,7 +785,7 @@ pub fn run() {
             cfg, gpu, screens: Vec::new(), island, menu_pending: false, fake_lyrics: args.iter().any(|a| a == "--demo-lyrics"),
             frame_size: args.iter().position(|a| a == "--size").and_then(|i| args.get(i + 1))
                 .and_then(|v| v.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))), upd: Default::default(), next_update_check: now + Duration::from_secs(30), upd_notified: false, power: crate::power::source(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
-            lyr_slot: Arc::new(Mutex::new(None)), lyr: (0, Vec::new()), lyr_due: None,
+            lyr_slot: Arc::new(Mutex::new(None)), art_slot: Arc::new(Mutex::new(None)), art: None, lyr: (0, Vec::new()), lyr_due: None,
             pal: Palette::default(), pal_target: Palette::default(), cover_pal: None, track_seen: 0, last_playing: now, pending: None,
             tray, waiting_desktop: 0, rebuild_at: None, last: now, next_frame: now, next_card: now,
             next_watch: now + Duration::from_secs(2), stop, quit: false, monitors: Vec::new(), frames: 0, started: now,
