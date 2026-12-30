@@ -13,10 +13,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::*;
 
-const HLSL: &str = concat!(include_str!("shaders/effects.hlsl"), include_str!("shaders/world.hlsl"));
+const HLSL: &str = include_str!("shaders/effects.hlsl");
 
-pub const EFFECTS: [(&str, &str); 9] = [
-    ("world", "Mon île"),
+pub const EFFECTS: [(&str, &str); 8] = [
     ("ribbon", "Rubans"),
     ("lava", "Lave"),
     ("cover", "Pochette floutée"),
@@ -44,8 +43,7 @@ struct Globals {
 
 /// Per-effect settings in config.json "effects": (name, default, min, max), sent to the shader in this
 /// order (p0.xyzw, p1.xyzw). Every effect also takes "speed" (animation speed, with general.speed).
-pub const EFFECT_PARAMS: [(&str, &[(&str, f32, f32, f32)]); 9] = [
-    ("world", &[("distance", 1.0, 0.5, 1.8)]),
+pub const EFFECT_PARAMS: [(&str, &[(&str, f32, f32, f32)]); 8] = [
     ("ribbon", &[("count", 15.0, 3.0, 15.0), ("amplitude", 1.0, 0.2, 2.0), ("width", 1.0, 0.3, 2.0)]),
     ("lava", &[("size", 1.0, 0.4, 2.0), ("glow", 1.0, 0.3, 2.0)]),
     ("cover", &[("zoom", 1.0, 1.0, 2.0), ("vignette", 1.0, 0.0, 2.0)]),
@@ -104,39 +102,7 @@ fn compile(entries: &[(&str, &str)]) -> windows::core::Result<Vec<Vec<u8>>> {
     }
 }
 
-/// Compiled shaders of an effect: its pixel shader, then the mesh shaders (world only).
-type Code = Vec<Vec<u8>>;
-
-fn compile_effect(key: &str) -> windows::core::Result<Code> {
-    let ps = format!("ps_{key}");
-    let mut e = vec![(ps.as_str(), "ps_4_0")];
-    if key == "world" { e.extend([("vs_mesh", "vs_4_0"), ("ps_mesh", "ps_4_0")]); }
-    compile(&e)
-}
-
-/// GPU side of the "world" effect: exists only while it is the effect chosen.
-struct World {
-    vs: ID3D11VertexShader,
-    ps: ID3D11PixelShader,
-    layout: ID3D11InputLayout,
-    cb: ID3D11Buffer,
-    raster: ID3D11RasterizerState,
-    depth_on: ID3D11DepthStencilState,
-    /// Vertices of the island and their number; None: to rebuild
-    mesh: Option<(ID3D11Buffer, u32)>,
-    /// One set of multisampled targets per render size
-    targets: Vec<Msaa>,
-}
-
-struct Msaa { w: u32, h: u32, tex: ID3D11Texture2D, rtv: ID3D11RenderTargetView, dsv: ID3D11DepthStencilView }
-
-struct Effect { key: String, ps: ID3D11PixelShader, world: Option<World> }
-
 pub struct Gpu {
-    /// Plants of the world, the one of the artist playing, and a forced hour (tests)
-    plants: Vec<crate::memory::Plant>,
-    pub plant_playing: Option<usize>,
-    pub hour: Option<f32>,
     /// OLED mode: pure blacks and a slow pixel shift (burn-in protection)
     pub oled: bool,
     born: std::time::Instant,
@@ -146,9 +112,9 @@ pub struct Gpu {
     vs: ID3D11VertexShader,
     blend_ps: ID3D11PixelShader,
     blit_ps: ID3D11PixelShader,
-    ps: Option<Effect>,
-    next_ps: Option<Effect>,
-    compiling: Option<(String, std::sync::mpsc::Receiver<Option<Code>>)>,
+    ps: Option<(String, ID3D11PixelShader)>,
+    next_ps: Option<(String, ID3D11PixelShader)>,
+    compiling: Option<(String, std::sync::mpsc::Receiver<Option<Vec<u8>>>)>,
     cb: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     alpha_blend: ID3D11BlendState,
@@ -261,7 +227,7 @@ impl Gpu {
             d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-            Ok(Gpu { plants: Vec::new(), plant_playing: None, hour: None, device, ctx, factory, vs: vs.unwrap(), blend_ps: blend_ps.unwrap(), blit_ps: blit_ps.unwrap(), ps: None, next_ps: None, compiling: None,
+            Ok(Gpu { device, ctx, factory, vs: vs.unwrap(), blend_ps: blend_ps.unwrap(), blit_ps: blit_ps.unwrap(), ps: None, next_ps: None, compiling: None,
                      cb: cb.unwrap(), sampler: sampler.unwrap(), alpha_blend: alpha_blend.unwrap(), oled: false, born: std::time::Instant::now(), cover: None, cover_blur: None,
                      d2d, dwrite })
         }
@@ -269,106 +235,28 @@ impl Gpu {
 
     /// Compiles the effect's shader if it is not the current one (only one effect is kept in memory).
     pub fn set_effect(&mut self, key: &str) {
-        if self.ps.as_ref().map_or(false, |e| e.key == key) { return; }
+        if self.ps.as_ref().map_or(false, |(k, _)| k == key) { return; }
         let key = if EFFECTS.iter().any(|(k, _)| *k == key) { key } else { "ribbon" };
-        match compile_effect(key).and_then(|c| self.make_effect(key, &c)) {
-            Ok(e) => self.ps = Some(e),
+        match compile(&[(&format!("ps_{key}"), "ps_4_0")]) {
+            Ok(code) => unsafe {
+                let mut ps = None;
+                if self.device.CreatePixelShader(&code[0], None, Some(&mut ps)).is_ok() {
+                    self.ps = Some((key.to_string(), ps.unwrap()));
+                }
+            },
             Err(e) => crate::warn!("Effet {key} indisponible : {e}"),
         }
-    }
-
-    fn make_effect(&self, key: &str, code: &Code) -> windows::core::Result<Effect> {
-        unsafe {
-            let mut ps = None;
-            self.device.CreatePixelShader(&code[0], None, Some(&mut ps))?;
-            let world = if key == "world" { Some(self.make_world(&code[1], &code[2])?) } else { None };
-            Ok(Effect { key: key.to_string(), ps: ps.unwrap(), world })
-        }
-    }
-
-    fn make_world(&self, vs_code: &[u8], ps_code: &[u8]) -> windows::core::Result<World> {
-        unsafe {
-            let d = &self.device;
-            let (mut vs, mut ps, mut layout, mut cb, mut raster, mut depth_on) = (None, None, None, None, None, None);
-            d.CreateVertexShader(vs_code, None, Some(&mut vs))?;
-            d.CreatePixelShader(ps_code, None, Some(&mut ps))?;
-            let el = |name: PCSTR, format, offset| D3D11_INPUT_ELEMENT_DESC { SemanticName: name, Format: format, AlignedByteOffset: offset,
-                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, ..Default::default() };
-            d.CreateInputLayout(&[el(s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, 0), el(s!("NORMAL"), DXGI_FORMAT_R32G32B32_FLOAT, 12),
-                                  el(s!("COLOR"), DXGI_FORMAT_R32G32B32_FLOAT, 24), el(s!("TEXCOORD"), DXGI_FORMAT_R32G32B32A32_FLOAT, 36)],
-                                vs_code, Some(&mut layout))?;
-            d.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: std::mem::size_of::<crate::world::View>() as u32, Usage: D3D11_USAGE_DEFAULT,
-                                                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut cb))?;
-            d.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: TRUE,
-                                                             MultisampleEnable: TRUE, ..Default::default() }, Some(&mut raster))?;
-            d.CreateDepthStencilState(&D3D11_DEPTH_STENCIL_DESC { DepthEnable: TRUE, DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ALL,
-                                                                  DepthFunc: D3D11_COMPARISON_LESS, ..Default::default() }, Some(&mut depth_on))?;
-            Ok(World { vs: vs.unwrap(), ps: ps.unwrap(), layout: layout.unwrap(), cb: cb.unwrap(), raster: raster.unwrap(),
-                       depth_on: depth_on.unwrap(), mesh: None, targets: Vec::new() })
-        }
-    }
-
-    /// The memory changed: the island is rebuilt at the next frame that shows it.
-    pub fn set_plants(&mut self, plants: Vec<crate::memory::Plant>, playing: Option<usize>) {
-        self.plant_playing = playing;
-        if plants == self.plants { return; }
-        self.plants = plants;
-        for e in [self.ps.as_mut(), self.next_ps.as_mut()].into_iter().flatten() {
-            if let Some(w) = &mut e.world { w.mesh = None; }
-        }
-    }
-
-    fn make_msaa(&self, w: u32, h: u32) -> windows::core::Result<Msaa> {
-        unsafe {
-            // 4x on both formats when the card offers it (always the case from feature level 10.1)
-            let ok = |f| self.device.CheckMultisampleQualityLevels(f, 4).map_or(false, |q| q > 0);
-            let count = if ok(DXGI_FORMAT_B8G8R8A8_UNORM) && ok(DXGI_FORMAT_D32_FLOAT) { 4 } else { 1 };
-            let desc = |format, bind: D3D11_BIND_FLAG| D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: count, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: bind.0 as u32, ..Default::default() };
-            let (mut tex, mut dep, mut rtv, mut dsv) = (None, None, None, None);
-            self.device.CreateTexture2D(&desc(DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET), None, Some(&mut tex))?;
-            self.device.CreateTexture2D(&desc(DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL), None, Some(&mut dep))?;
-            let tex: ID3D11Texture2D = tex.unwrap();
-            self.device.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
-            self.device.CreateDepthStencilView(&dep.unwrap(), None, Some(&mut dsv))?;
-            Ok(Msaa { w, h, tex, rtv: rtv.unwrap(), dsv: dsv.unwrap() })
-        }
-    }
-
-    /// Gets the island and the targets ready. False: this effect has no world, or the card refused.
-    fn prepare_world(&mut self, w: u32, h: u32) -> bool {
-        let Some(world) = self.ps.as_ref().and_then(|e| e.world.as_ref()) else { return false };
-        let mesh = if world.mesh.is_none() {
-            let v = crate::world::build(&self.plants);
-            let desc = D3D11_BUFFER_DESC { ByteWidth: std::mem::size_of_val(&v[..]) as u32, Usage: D3D11_USAGE_IMMUTABLE,
-                                           BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32, ..Default::default() };
-            let init = D3D11_SUBRESOURCE_DATA { pSysMem: v.as_ptr() as _, ..Default::default() };
-            let mut b = None;
-            if let Err(e) = unsafe { self.device.CreateBuffer(&desc, Some(&init), Some(&mut b)) } { crate::warn!("Île : {e}"); return false; }
-            crate::info!("Île : {} artistes, {} triangles", self.plants.len(), v.len() / 3);
-            b.map(|b| (b, v.len() as u32))
-        } else { None };
-        let target = if world.targets.iter().any(|t| t.w == w && t.h == h) { None } else {
-            match self.make_msaa(w, h) { Ok(t) => Some(t), Err(e) => { crate::warn!("Île : {e}"); return false; } }
-        };
-        let world = self.ps.as_mut().unwrap().world.as_mut().unwrap();
-        if mesh.is_some() { world.mesh = mesh; }
-        if let Some(t) = target {
-            if world.targets.len() >= 4 { world.targets.clear(); } // sizes no longer used (screens changed)
-            world.targets.push(t);
-        }
-        true
     }
 
     /// Starts compiling an effect on a worker thread, so the wallpaper keeps running meanwhile.
     pub fn request_effect(&mut self, key: &str) {
         let key = if EFFECTS.iter().any(|(k, _)| *k == key) { key } else { "ribbon" };
-        if self.ps.as_ref().map_or(false, |e| e.key == key) { self.compiling = None; self.next_ps = None; return; }
+        if self.ps.as_ref().map_or(false, |(k, _)| k == key) { self.compiling = None; self.next_ps = None; return; }
         if self.compiling.as_ref().map_or(false, |(k, _)| k == key) { return; }
         let (tx, rx) = std::sync::mpsc::channel();
         let k = key.to_string();
         let _ = std::thread::Builder::new().name("shader".into()).stack_size(1 << 20).spawn(move || {
-            let code = compile_effect(&k).ok();
+            let code = compile(&[(&format!("ps_{k}"), "ps_4_0")]).ok().and_then(|mut v| v.pop());
             let _ = tx.send(code);
         });
         self.compiling = Some((key.to_string(), rx));
@@ -381,10 +269,12 @@ impl Gpu {
             Ok(Some(code)) => {
                 let k = k.clone();
                 self.compiling = None;
-                match self.make_effect(&k, &code) {
-                    Ok(e) => { self.next_ps = Some(e); true }
-                    Err(e) => { crate::warn!("Effet {k} indisponible : {e}"); false }
+                let mut ps = None;
+                if unsafe { self.device.CreatePixelShader(&code, None, Some(&mut ps)) }.is_ok() {
+                    self.next_ps = Some((k, ps.unwrap()));
+                    return true;
                 }
+                false
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             _ => { self.compiling = None; false }
@@ -392,7 +282,7 @@ impl Gpu {
     }
 
     /// Effect on screen (a newly chosen one may still be compiling).
-    pub fn current_effect(&self) -> String { self.ps.as_ref().map(|e| e.key.clone()).unwrap_or_default() }
+    pub fn current_effect(&self) -> String { self.ps.as_ref().map(|(k, _)| k.clone()).unwrap_or_default() }
 
     pub fn swap_effect(&mut self) {
         if let Some(n) = self.next_ps.take() { self.ps = Some(n); }
@@ -525,17 +415,16 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     pub fn render(&mut self, s: &mut Surface, st: &EffectState, audio: &AudioState, intensity: f32, pal: &Palette,
                   params: [f32; 8], lyrics: Option<LyricsFrame>, dt: f32) {
-        let Some(ps) = self.ps.as_ref().map(|e| e.ps.clone()) else { return };
+        let Some((_, ps)) = self.ps.clone() else { return };
         // Full-resolution back buffer while lyrics are on screen (crisp text), effect resolution otherwise.
         // The vinyl is always drawn at screen resolution: the cover must stay sharp.
-        let hq = self.ps.as_ref().map_or(false, |e| e.key == "vinyl");
+        let hq = self.ps.as_ref().map_or(false, |(k, _)| k == "vinyl");
         let want_full = hq || lyrics.as_ref().map_or(false, |l| !l.lines.is_empty()) || s.lyrics.visible();
         self.set_full(s, want_full);
         let hq = hq && s.full;
         if hq { s.scene = None; }
         else if s.full && s.scene.is_none() && (s.sw != s.w || s.sh != s.h) { s.scene = self.make_scene(s.w, s.h); }
         let (rw, rh) = if hq { (s.sw, s.sh) } else { (s.w, s.h) };
-        let has_world = self.prepare_world(rw, rh);
         let Some(back) = s.back.as_ref() else { return };
         let (scene_rtv, scene_tex) = match &s.scene {
             Some(sc) => (sc.rtv.clone(), sc.tex.clone()),
@@ -560,16 +449,12 @@ impl Gpu {
         unsafe {
             let c = self.ctx.clone();
             c.UpdateSubresource(&self.cb, 0, None, &g as *const _ as _, 0, 0);
-            let world = if has_world { self.ps.as_ref().and_then(|e| e.world.as_ref()) } else { None };
-            let msaa = world.and_then(|w| w.targets.iter().find(|t| t.w == rw && t.h == rh));
-            // The world is drawn in its multisampled target, everything else straight into the scene.
-            let first_rtv = msaa.map_or(&scene_rtv, |m| &m.rtv).clone();
-            c.OMSetRenderTargets(Some(&[Some(first_rtv.clone())]), None);
+            c.OMSetRenderTargets(Some(&[Some(scene_rtv.clone())]), None);
             // OLED: the whole picture drifts by a few pixels over minutes, the uncovered edge stays black
             let (ox, oy) = if self.oled {
                 let t = self.born.elapsed().as_secs_f32();
                 let a = 3.0 * rw as f32 / 1920.0;
-                c.ClearRenderTargetView(&first_rtv, &[0.0, 0.0, 0.0, 1.0]);
+                c.ClearRenderTargetView(&scene_rtv, &[0.0, 0.0, 0.0, 1.0]);
                 ((a * (t * std::f32::consts::TAU / 240.0).sin()).round(), (a * (t * std::f32::consts::TAU / 310.0).sin()).round())
             } else { (0.0, 0.0) };
             c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: ox, TopLeftY: oy, Width: rw as f32, Height: rh as f32, MaxDepth: 1.0, ..Default::default() }]));
@@ -580,32 +465,7 @@ impl Gpu {
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             c.PSSetShaderResources(0, Some(&[self.cover.clone(), self.cover_blur.clone(), None]));
             c.OMSetBlendState(None, None, 0xffffffff);
-            if let Some(w) = world {
-                let v = crate::world::view(st.time, rw as f32 / rh as f32, self.plants.len(), self.plant_playing, params[0], self.hour);
-                c.UpdateSubresource(&w.cb, 0, None, &v as *const _ as _, 0, 0);
-                c.PSSetConstantBuffers(1, Some(&[Some(w.cb.clone())]));
-            }
             c.Draw(3, 0);
-            if let (Some(w), Some(m), Some((vb, n))) = (world, msaa, world.and_then(|w| w.mesh.as_ref())) {
-                c.ClearDepthStencilView(&m.dsv, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
-                c.OMSetRenderTargets(Some(&[Some(m.rtv.clone())]), &m.dsv);
-                c.OMSetDepthStencilState(&w.depth_on, 0);
-                c.RSSetState(&w.raster);
-                c.IASetInputLayout(&w.layout);
-                let (stride, offset) = (std::mem::size_of::<crate::world::Vertex>() as u32, 0u32);
-                c.IASetVertexBuffers(0, 1, Some(&Some(vb.clone())), Some(&stride), Some(&offset));
-                c.VSSetShader(&w.vs, None);
-                c.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone()), Some(w.cb.clone())]));
-                c.PSSetShader(&w.ps, None);
-                c.Draw(*n, 0);
-                // back to the state of the full-screen passes
-                c.OMSetDepthStencilState(None, 0);
-                c.RSSetState(None);
-                c.IASetInputLayout(None);
-                c.VSSetShader(&self.vs, None);
-                c.OMSetRenderTargets(Some(&[Some(scene_rtv.clone())]), None);
-                c.ResolveSubresource(&scene_tex, 0, &m.tex, 0, DXGI_FORMAT_B8G8R8A8_UNORM);
-            }
 
             // Crossfade from the last frame of the previous track / effect
             if s.trans > 0.0 {
@@ -691,7 +551,7 @@ impl EffectState {
                 self.star_speed += (target - self.star_speed) * (1.0 - (-dt / 0.13).exp());
                 self.star_z = (self.star_z + dt * self.star_speed) % 1.0;
             }
-            "scope" | "world" => self.time += dt,
+            "scope" => self.time += dt,
             "lava" => {
                 let (w, h) = (1080.0 * aspect, 1080.0);
                 if self.blobs.is_empty() {

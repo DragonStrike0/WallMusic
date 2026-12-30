@@ -66,7 +66,7 @@ const RANGES: [(i32, f32, f32); 7] = [
 fn param_label(name: &str) -> &'static str {
     match name {
         "count" => "Nombre", "amplitude" => "Amplitude", "width" => "Largeur", "size" => "Taille", "glow" => "Lueur",
-        "zoom" => "Zoom", "distance" => "Distance", "vignette" => "Vignette", "density" => "Densité", "bands" => "Bandes", "brightness" => "Luminosité",
+        "zoom" => "Zoom", "vignette" => "Vignette", "density" => "Densité", "bands" => "Bandes", "brightness" => "Luminosité",
         "swirl" => "Tourbillon", "sheen" => "Reflets", "thickness" => "Épaisseur", "height" => "Hauteur",
         _ => "Réglage",
     }

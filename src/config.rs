@@ -19,13 +19,11 @@ pub struct General {
     pub hd_covers: bool,
     /// OLED screens: pure blacks (pixels off) and a slow shift of a few pixels against burn-in
     pub oled: bool,
-    /// Musical memory: note every listen in memory.jsonl (on this PC only)
-    pub memory: bool,
 }
 impl Default for General {
     fn default() -> Self {
         Self { active_effect: "ribbon".into(), wallpaper_mode: "desktop".into(), intensity: 1.0, fps: 30,
-               render_scale: serde_json::Value::String("auto".into()), speed: 1.0, hd_covers: true, oled: false, memory: true }
+               render_scale: serde_json::Value::String("auto".into()), speed: 1.0, hd_covers: true, oled: false }
     }
 }
 

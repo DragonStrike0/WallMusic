@@ -49,9 +49,6 @@ enum Change { Effect, Track(Option<Arc<Vec<u8>>>) }
 struct App {
     cfg: Config,
     gpu: Gpu,
-    memory: crate::memory::Memory,
-    /// Test: invented artists instead of the memory (--demo-world N)
-    demo_world: Option<usize>,
     screens: Vec<Screen>,
     island: Island,
     menu_pending: bool,
@@ -273,14 +270,6 @@ impl App {
         }
     }
 
-    fn update_world(&mut self, artist: &str) {
-        let (plants, cur) = match self.demo_world {
-            Some(n) => (crate::memory::demo(n), n.checked_sub(1).map(|n| n / 3)),
-            None => self.memory.plants(artist),
-        };
-        self.gpu.set_plants(plants, cur);
-    }
-
     fn set_effect(&mut self, key: &str) {
         self.cfg.general.active_effect = key.to_string();
         self.save_cfg();
@@ -377,7 +366,6 @@ impl App {
                 crate::power::Source::Saver => "Économie sur batterie (économiseur Windows : 15 i/s)".to_string(),
             };
             add(m, 450, &label, self.cfg.power.battery_saver);
-            add(m, 453, "Mémoire musicale (sur ce PC seulement)", self.cfg.general.memory);
             add(m, 452, "Mode OLED (noirs purs, anti-marquage)", self.cfg.general.oled);
             if let Some(app) = &self.last_app {
                 let on = self.cfg.power.pause_when.iter().any(|e| e.eq_ignore_ascii_case(app));
@@ -412,7 +400,6 @@ impl App {
                 self.cfg.general.fps = crate::power::fps_choices(self.max_hz)[id - 300];
                 self.save_cfg();
             }
-            453 => { self.cfg.general.memory = !self.cfg.general.memory; self.save_cfg(); }
             452 => { self.cfg.general.oled = !self.cfg.general.oled; self.save_cfg(); }
             460 => { let r = self.upd.lock().unwrap().latest.clone(); if let Some(r) = r { crate::update::download(r, self.upd.clone()); } }
             461 => crate::update::check(crate::update::repo(&self.cfg), self.upd.clone()),
@@ -652,10 +639,6 @@ impl App {
 
         // media
         let snap = self.media.lock().unwrap().clone();
-        self.memory.enabled = self.cfg.general.memory;
-        let accent = if self.pending.is_none() { self.cover_pal.as_ref().map(|p| p.accent) } else { None };
-        let grown = self.memory.tick(&snap, &self.astate, accent);
-        if grown || snap.track_id != self.track_seen { self.update_world(&snap.artist); }
         if snap.playing { self.last_playing = now; }
         if snap.track_id != self.track_seen {
             self.track_seen = snap.track_id;
@@ -735,7 +718,7 @@ impl App {
         if now >= self.next_frame {
             let fps = self.target_fps();
             let own: Vec<HWND> = std::iter::once(self.island.hwnd).collect();
-            let idle = !snap.playing && !self.astate.active() && self.demo_world.is_none();
+            let idle = !snap.playing && !self.astate.active();
             let k = 1.0 - (-dt / 0.6).exp();
             self.pal.lerp(&self.pal_target, k);
             self.gpu.oled = self.cfg.general.oled;
@@ -770,7 +753,6 @@ impl App {
     fn shutdown(&mut self) {
         crate::info!("Arrêt... ({:.1} images/s en moyenne)", self.frames as f32 / self.started.elapsed().as_secs_f32());
         self.stop.store(true, Ordering::Relaxed);
-        self.memory.finish();
         let embedded = self.embedded();
         self.destroy_screens();
         unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(self.tray)); }
@@ -834,12 +816,8 @@ pub fn run() {
         let mut island = Island::new(&cfg).expect("island");
         if args.iter().any(|a| a == "--demo-island") { island.demo = Some(Instant::now()); }
 
-        let memory = crate::memory::Memory::load(config::exe_dir().join("memory.jsonl"), cfg.general.memory, &island.history);
-        let num = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
-
         let now = Instant::now();
         let mut app = App {
-            memory, demo_world: num("--demo-world").map(|n| n as usize),
             cfg, gpu, screens: Vec::new(), island, menu_pending: false, fake_lyrics: args.iter().any(|a| a == "--demo-lyrics"),
             frame_size: args.iter().position(|a| a == "--size").and_then(|i| args.get(i + 1))
                 .and_then(|v| v.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))), upd: Default::default(), next_update_check: now + Duration::from_secs(30), upd_notified: false, power: crate::power::source(), max_hz: crate::power::max_refresh(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
@@ -849,8 +827,6 @@ pub fn run() {
             next_watch: now + Duration::from_secs(2), stop, quit: false, monitors: Vec::new(), frames: 0, started: now,
         };
         crate::info!("Rafraîchissement de l'écran : {} Hz, cible {} i/s", app.max_hz, app.target_fps());
-        app.gpu.hour = num("--hour");
-        app.update_world("");
         let eff = app.effect();
         app.gpu.set_effect(&eff);
         app.create_screens();
