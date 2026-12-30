@@ -101,7 +101,7 @@ Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoo
 
 Au repos, c'est un fin trait aux couleurs de la pochette, accroché au bord de l'écran (en haut au centre par défaut), qui ondule sur la basse.
 
-- **Ouverture** : laissez la souris un instant dessus, ou poussez-la contre le bord de l'écran juste à côté. La bulle se comporte comme une goutte : elle s'étire, reliée au bord par un col, puis s'étale avec un rebond. À la fermeture, elle est aspirée vers le bord.
+- **Ouverture** : laissez la souris un instant dessus, ou poussez-la contre le bord de l'écran juste à côté. Le trait gonfle légèrement sous la souris, puis devient le lecteur d'un seul mouvement souple : la pochette grandit avec la bulle et les textes se mettent au net. À la fermeture, tout se replie dans le trait.
 - **Contenu** : pochette, titre, artiste, ligne de paroles, boutons, volume, barre de progression avec les temps.
 - **Nouveau morceau** : elle montre le titre pendant 3 s.
 - **Volume changé** (clavier, Windows ou ailleurs) : elle montre le niveau pendant 1,5 s.

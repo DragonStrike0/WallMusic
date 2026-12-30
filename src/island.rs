@@ -2,13 +2,18 @@
 //! player when the mouse rests on it, and briefly shows the new track or the volume when they change.
 //!
 //! It is a per-pixel-alpha layered window resized every frame to the exact shape: transparent pixels let the
-//! clicks through, and at rest it is only a few pixels big. Shape and content follow springs.
+//! clicks through, and at rest it is only a few pixels big.
+//!
+//! Motion: one continuous shape. Its size follows springs that can be redirected at any time, and everything
+//! inside is derived from that shape: the cover is a single element that grows from the pill to the player,
+//! the texts scale with the body and come into focus (or blur away) as it moves.
 use crate::config::Config;
 use crate::image::Rgb;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{implement, w, Interface, HSTRING};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -29,13 +34,13 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 struct Shape { w: f32, h: f32, r: f32, s: f32 }
 
 // Logical sizes (multiplied by the DPI scale).
-const OPEN: Shape = Shape { w: 520.0, h: 168.0, r: 28.0, s: 14.0 };
-const PEEK: Shape = Shape { w: 340.0, h: 54.0, r: 22.0, s: 10.0 };
+const OPEN: Shape = Shape { w: 520.0, h: 168.0, r: 34.0, s: 14.0 };
+const PEEK: Shape = Shape { w: 340.0, h: 54.0, r: 24.0, s: 10.0 };
 const VOLUME: Shape = Shape { w: 230.0, h: 44.0, r: 20.0, s: 10.0 };
 const REST_H: f32 = 5.0;
 const MAX_W: f32 = 760.0;
-/// Room around the body for the drop's squash and neck.
-const PAD: f32 = 24.0;
+/// Room around the body for the overshoot of the neck.
+const PAD: f32 = 10.0;
 const MAX_H: f32 = 240.0;
 const COVER: f32 = 124.0;
 const X0: f32 = 160.0; // open layout: text column
@@ -72,11 +77,14 @@ impl Spring {
             self.x += self.v * h;
         }
     }
+    /// Spring given by its period (s) and damping, which is easier to tune by eye than a stiffness.
+    fn to(&mut self, target: f32, dt: f32, response: f32, damping: f32) { self.step(target, dt, std::f32::consts::TAU / response, damping); }
     fn settled(&self, target: f32) -> bool { (self.x - target).abs() < 0.05 && self.v.abs() < 0.5 }
 }
 
 fn ease(cur: &mut f32, target: f32, dt: f32, tau: f32) { *cur += (target - *cur) * (1.0 - (-dt / tau).exp()); }
 fn sm(a: f32, b: f32, x: f32) -> f32 { let t = ((x - a) / (b - a)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 fn lerp3(a: Rgb, b: Rgb, t: f32) -> Rgb { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
 fn pt(x: f32, y: f32) -> D2D_POINT_2F { D2D_POINT_2F { x, y } }
 fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F { D2D_RECT_F { left: l, top: t, right: r, bottom: b } }
@@ -204,7 +212,7 @@ pub struct Island {
     dwell: Option<Instant>,
     leave: Option<Instant>,
     gw: Spring,
-    /// The shape is growing (drop falling) rather than retracting; and the height it heads to.
+    /// The shape is growing rather than retracting; and the height it heads to.
     grow: bool,
     tgt_h: f32,
     gh: Spring,
@@ -213,6 +221,8 @@ pub struct Island {
     open_a: f32,
     peek_a: f32,
     vol_a: f32,
+    /// Cover opacity: shared by the pill and the player, so it never blinks between them.
+    cov_a: f32,
     hover: Hit,
     press: Hit,
     shown: bool,
@@ -298,7 +308,7 @@ impl Island {
                 line: accent, line_t: accent, bg: dark, bg_t: dark,
                 mode: Mode::Rest, mode_until: None, dwell: None, leave: None,
                 gw: Spring::new(r.w), gh: Spring::new(r.h), gr: Spring::new(r.r), gs: Spring::new(r.s),
-                open_a: 0.0, peek_a: 0.0, vol_a: 0.0, hover: Hit::None, press: Hit::None, shown: false, last: Instant::now(),
+                open_a: 0.0, peek_a: 0.0, vol_a: 0.0, cov_a: 0.0, hover: Hit::None, press: Hit::None, shown: false, last: Instant::now(),
                 pending_actions: Vec::new(), enabled: cfg.card.visible,
                 title: String::new(), artist: String::new(), lyric: String::new(), lyric_old: String::new(),
                 lyric_shown: String::new(), lyric_t: 1.0, playing: false, pos: 0.0, dur: 0.0, bass: 0.0, spectrum: [0.0; 4],
@@ -385,8 +395,25 @@ impl Island {
     pub fn take_actions(&mut self) -> Vec<Action> { std::mem::take(&mut self.pending_actions) }
 
     // ---- geometry ----
-    /// Body origin (x) inside the window, in logical px.
-    fn body_x(&self) -> f32 { self.gs.x.max(0.0) + 2.0 + PAD }
+    /// Window left edge and width (screen px), and the body's x inside the window (logical px). The body keeps
+    /// its exact sub-pixel position: rounding it with the window would make the edges tremble as it grows.
+    fn frame_x(&self) -> (i32, i32, f32) {
+        let half = ((self.gw.x / 2.0 + self.gs.x.max(0.0) + 2.0 + PAD) * self.scale).ceil();
+        let cx = self.anchor_cx();
+        let left = (cx - half).floor();
+        (left as i32, 2 * half as i32 + 1, (cx - left) / self.scale - self.gw.x / 2.0)
+    }
+    fn body_x(&self) -> f32 { self.frame_x().2 }
+
+    /// Cover rectangle in the body (x, y, size, corner radius), derived from the shape alone.
+    fn cover_rect(&self) -> (f32, f32, f32, f32) {
+        let (w, h) = (self.gw.x, self.gh.x);
+        let t = (h - PEEK.h) / (OPEN.h - PEEK.h);
+        let (x, size, r) = if t < 0.0 { let k = h / PEEK.h; (9.0 * k, 38.0 * k, 11.0 * k) }
+                           else { (mix(9.0, 18.0, t), mix(38.0, COVER, t), mix(11.0, 16.0, t)) };
+        let size = size.min(w - 2.0 * x).max(0.0);
+        (x, (h - size) / 2.0, size, r.min(size / 2.0))
+    }
 
     fn bottom(&self) -> bool { self.opts.position == "bottom" }
 
@@ -524,8 +551,10 @@ impl Island {
 
         if let Some(t0) = self.demo {
             let t = t0.elapsed().as_secs_f32();
+            if self.title.is_empty() { self.title = "Titre du morceau".into(); self.artist = "Nom de l'artiste".into(); }
             self.mode = if t < 3.5 { Mode::Peek } else if t < 4.5 { Mode::Rest } else if t < 6.0 { Mode::Volume }
-                        else if t < 6.6 { Mode::Rest } else if t < 12.0 { Mode::Open } else { Mode::Rest };
+                        else if t < 6.6 { Mode::Rest } else if t < 12.0 { Mode::Open }
+                        else if t < 13.0 { Mode::Rest } else if t < 14.5 { Mode::Peek } else if t < 16.0 { Mode::Open } else { Mode::Rest };
             self.view_hist = (10.4..12.0).contains(&t);
             self.mode_until = None;
         } else {
@@ -571,33 +600,28 @@ impl Island {
         }
         }
 
-        // Shape springs: lively when opening, calmer when closing.
-        let target = match self.mode { Mode::Open => OPEN, Mode::Peek => PEEK, Mode::Volume => VOLUME, Mode::Rest => rest(self.playing) };
-        // A liquid drop: when it falls, the height leads and the width follows late (it stretches, then
-        // spreads and wobbles); when it is drawn back, the width goes first and the height follows.
-        // The neck joining it to the screen edge thickens with speed.
-        if (target.h - self.tgt_h).abs() > 0.1 { self.grow = target.h > self.tgt_h; self.tgt_h = target.h; }
-        if self.grow {
-            self.gh.step(target.h, dt, 14.0, 0.42);
-            self.gw.step(target.w, dt, 9.0, 0.5);
-            self.gr.step(target.r, dt, 12.0, 0.6);
-            let neck = target.s + (self.gh.v.abs() * 0.035).min(28.0);
-            self.gs.step(neck, dt, 11.0, 0.55);
-        } else {
-            self.gw.step(target.w, dt, 24.0, 0.9);
-            self.gh.step(target.h, dt, 15.0, 0.85);
-            self.gr.step(target.r, dt, 20.0, 0.9);
-            let neck = target.s + (self.gh.v.abs() * 0.03).min(22.0);
-            self.gs.step(neck, dt, 16.0, 0.8);
+        let mut target = match self.mode { Mode::Open => OPEN, Mode::Peek => PEEK, Mode::Volume => VOLUME, Mode::Rest => rest(self.playing) };
+        // The mouse is on it but it isn't open yet: it swells a little, as if it felt the touch.
+        if self.dwell.is_some() && self.mode != Mode::Open {
+            if self.mode == Mode::Rest { target.w += 26.0; target.h += 5.0; target.r = 5.0; target.s = 4.0; }
+            else { target.w += 10.0; target.h += 4.0; }
         }
+        // Growing: a soft bounce, the width slightly ahead. Shrinking: longer and almost without bounce, the
+        // height slightly ahead so that it goes through a pill. Speeds carry over when the target changes.
+        if (target.h - self.tgt_h).abs() > 0.1 { self.grow = target.h > self.tgt_h; self.tgt_h = target.h; }
+        let ((rw, zw), (rh, zh)) = if self.grow { ((0.56, 0.80), (0.64, 0.78)) } else { ((0.66, 0.90), (0.58, 0.92)) };
+        self.gw.to(target.w, dt, rw, zw);
+        self.gh.to(target.h, dt, rh, zh);
+        self.gr.to(target.r, dt, rh, 0.95);
+        let neck = target.s + (self.gh.v.abs() * 0.008).min(6.0);
+        self.gs.to(neck, dt, rh, 0.95);
         self.gh.x = self.gh.x.max(2.0);
         self.gw.x = self.gw.x.max(20.0);
-        let fade_in = 0.12;
-        let fade_out = 0.06;
-        let fade = |v: &mut f32, on: bool| ease(v, if on { 1.0 } else { 0.0 }, dt, if on { fade_in } else { fade_out });
+        let fade = |v: &mut f32, on: bool| ease(v, if on { 1.0 } else { 0.0 }, dt, if on { 0.12 } else { 0.085 });
         fade(&mut self.open_a, self.mode == Mode::Open);
         fade(&mut self.peek_a, self.mode == Mode::Peek);
         fade(&mut self.vol_a, self.mode == Mode::Volume);
+        fade(&mut self.cov_a, matches!(self.mode, Mode::Open | Mode::Peek));
         for i in 0..3 {
             self.line[i] += (self.line_t[i] - self.line[i]) * (1.0 - (-dt / 0.5).exp());
             self.bg[i] += (self.bg_t[i] - self.bg[i]) * (1.0 - (-dt / 0.5).exp());
@@ -606,7 +630,9 @@ impl Island {
             self.lyric_old = std::mem::replace(&mut self.lyric_shown, self.lyric.clone());
             self.lyric_t = 0.0;
         }
-        ease(&mut self.hist_t, if self.view_hist && self.mode == Mode::Open { 1.0 } else { 0.0 }, dt, 0.09);
+        // While it closes, the view on screen stays as it is and leaves with the bubble.
+        if self.mode == Mode::Open { ease(&mut self.hist_t, if self.view_hist { 1.0 } else { 0.0 }, dt, 0.09); }
+        else if self.open_a < 0.01 { self.hist_t = 0.0; }
         if self.lyric_t < 1.0 { self.lyric_t = (self.lyric_t + dt / 0.3).min(1.0); }
 
         // Repaint only when something visible changed (software rendering + window update cost).
@@ -617,7 +643,7 @@ impl Island {
         }
 
         let moving = !(self.gw.settled(target.w) && self.gh.settled(target.h) && self.gs.settled(target.s))
-            || [self.open_a, self.peek_a, self.vol_a].iter().any(|a| *a > 0.002 && *a < 0.998)
+            || [self.open_a, self.peek_a, self.vol_a, self.cov_a].iter().any(|a| *a > 0.002 && *a < 0.998)
             || self.lyric_t < 1.0 || self.dwell.is_some() || (self.hist_t > 0.002 && self.hist_t < 0.998);
         if moving { Duration::from_millis(8) }
         else if self.mode != Mode::Rest || self.playing { Duration::from_millis(33) } // the line breathes with the bass
@@ -629,7 +655,7 @@ impl Island {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let q = |v: f32, k: f32| (v * k).round() as i32;
-        for v in [q(self.gw.x, 4.0), q(self.gh.x, 4.0), q(self.gr.x, 2.0), q(self.gs.x, 4.0), q(self.gh.v, 0.05), q(self.open_a, 255.0),
+        for v in [q(self.gw.x, 8.0), q(self.gh.x, 8.0), q(self.gr.x, 4.0), q(self.gs.x, 8.0), q(self.gh.v, 0.05), q(self.open_a, 255.0), q(self.cov_a, 255.0),
                   q(self.peek_a, 255.0), q(self.vol_a, 255.0), q(self.vol, 1000.0), q(self.lyric_t, 60.0),
                   q(self.line[0], 255.0), q(self.line[1], 255.0), q(self.line[2], 255.0),
                   q(self.bg[0], 255.0), q(self.bg[1], 255.0), q(self.bg[2], 255.0)] { v.hash(&mut h); }
@@ -648,76 +674,98 @@ impl Island {
         h.finish()
     }
 
-    /// Drop outline. `taper` narrows the top (a hanging drop), `belly` bulges the bottom edge down.
-    fn shape_path(&self, l: f32, w: f32, h: f32, r: f32, s: f32, taper: f32, belly: f32) -> Option<ID2D1PathGeometry> {
+    /// Outline: flows out of the screen edge through concave shoulders (`s`), down to corners whose curvature
+    /// builds up progressively. `belly` bulges the bottom edge with the speed.
+    fn shape_path(&self, l: f32, w: f32, h: f32, r: f32, s: f32, belly: f32) -> Option<ID2D1PathGeometry> {
         unsafe {
             let g = self.factory.CreatePathGeometry().ok()?;
             let sink = g.Open().ok()?;
-            let rr = r.min(h / 2.0).min(w / 2.0).max(0.0);
-            let s = s.min((h - rr).max(0.0)).max(0.0);
+            let r = r.min(h * 0.9).min(w / 2.0).max(0.1);
+            // The corner starts at 1.4 r instead of r; `a` keeps its middle where the circle's would be.
+            let e = (1.4 * r).min(w / 2.0).min(h * 0.95);
+            let a = ((2.343 * r - e) / 3.0).clamp(0.0, e);
+            let s = s.min(h - e).max(0.0);
             let rgt = l + w;
-            let c = 0.5523 * rr;
-            let (tl, tr) = (l + taper, rgt - taper);
-            let sy = h - rr;
             let bez = |p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| {
                 sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(p1.0, p1.1), point2: pt(p2.0, p2.1), point3: pt(p3.0, p3.1) });
             };
-            sink.BeginFigure(pt(tl - s, -1.0), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(pt(tl - s, 0.0));
-            // left "shoulder": a concave curve so the island seems to flow out of the screen edge
-            if s > 0.1 { bez((tl - s * 0.45, 0.0), (tl, s * 0.55), (tl, s)); }
-            // side: from the narrow neck out to the round body
-            if taper > 0.1 { bez((tl, s + (sy - s) * 0.55), (l, sy - (sy - s) * 0.35), (l, sy)); } else { sink.AddLine(pt(l, sy)); }
-            bez((l, sy + c), (l + rr - c, h), (l + rr, h));
-            let span = rgt - l - 2.0 * rr;
+            sink.BeginFigure(pt(l - s, -1.0), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(pt(l - s, 0.0));
+            if s > 0.1 { bez((l - s * 0.45, 0.0), (l, s * 0.45), (l, s)); }
+            sink.AddLine(pt(l, h - e));
+            bez((l, h - a), (l + a, h), (l + e, h));
+            let span = w - 2.0 * e;
             if belly.abs() > 0.05 && span > 1.0 {
-                bez((l + rr + span * 0.25, h + belly * 1.33), (rgt - rr - span * 0.25, h + belly * 1.33), (rgt - rr, h));
+                // flat where it meets the corners and in the middle: no visible joint
+                let (mid, q) = (l + w / 2.0, span * 0.22);
+                bez((l + e + q, h), (mid - q, h + belly), (mid, h + belly));
+                bez((mid + q, h + belly), (rgt - e - q, h), (rgt - e, h));
             } else {
-                sink.AddLine(pt(rgt - rr, h));
+                sink.AddLine(pt(rgt - e, h));
             }
-            bez((rgt - rr + c, h), (rgt, sy + c), (rgt, sy));
-            if taper > 0.1 { bez((rgt, sy - (sy - s) * 0.35), (tr, s + (sy - s) * 0.55), (tr, s)); } else { sink.AddLine(pt(rgt, s)); }
-            if s > 0.1 { bez((tr, s * 0.55), (tr + s * 0.45, 0.0), (tr + s, 0.0)); }
-            sink.AddLine(pt(tr + s, -1.0));
+            bez((rgt - a, h), (rgt, h - a), (rgt, h - e));
+            sink.AddLine(pt(rgt, s));
+            if s > 0.1 { bez((rgt, s * 0.45), (rgt + s * 0.45, 0.0), (rgt + s, 0.0)); }
+            sink.AddLine(pt(rgt + s, -1.0));
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close().ok()?;
             Some(g)
         }
     }
 
+    /// Draws a group of content laid out for a `size` body, scaled by `k` with its origin at (x, y). `blur`
+    /// (0..1) puts it out of focus: it is drawn in a smaller bitmap, then enlarged.
+    fn group(&self, rt: &ID2D1RenderTarget, size: Shape, (x, y, k): (f32, f32, f32), blur: f32, draw: impl Fn(&ID2D1RenderTarget)) {
+        let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y };
+        unsafe {
+            if blur > 0.03 {
+                let d = 1.0 + 5.0 * blur.min(1.0);
+                let px = D2D_SIZE_U { width: (size.w * self.scale / d).ceil() as u32, height: (size.h * self.scale / d).ceil() as u32 };
+                let dip = D2D_SIZE_F { width: size.w, height: size.h };
+                if let Ok(layer) = rt.CreateCompatibleRenderTarget(Some(&dip), Some(&px), None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE) {
+                    layer.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                    layer.BeginDraw();
+                    layer.Clear(Some(&D2D1_COLOR_F::default()));
+                    draw(&layer);
+                    if layer.EndDraw(None, None).is_ok() {
+                        if let Ok(bmp) = layer.GetBitmap() {
+                            rt.SetTransform(&m);
+                            rt.DrawBitmap(&bmp, Some(&rect(0.0, 0.0, size.w, size.h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                        }
+                    }
+                    return;
+                }
+            }
+            rt.SetTransform(&m);
+            draw(rt);
+        }
+    }
+
     fn paint(&mut self) {
         let (w, h, r, s) = (self.gw.x, self.gh.x, self.gr.x, self.gs.x.max(0.0));
-        // Squash and stretch from the vertical speed (volume roughly kept): falling makes the drop
-        // thinner, longer and pointed at the neck; the rebound flattens and widens it.
-        let st = (self.gh.v / 1000.0).clamp(-1.0, 1.0);
-        let (stretch, squash) = if self.grow { (st.max(0.0), (-st).max(0.0)) } else { ((-st).max(0.0), 0.0) };
-        let wd = w * (1.0 - 0.10 * stretch + 0.07 * squash);
-        let taper = (wd * 0.22 * stretch).min(wd * 0.3);
         let ripple = if h < 12.0 && self.playing { 1.5 * self.bass.min(1.0) } else { 0.0 }; // the line ripples on the bass
-        let belly = ((h * 0.12 * stretch).min(14.0) - 4.0 * squash + ripple).max(-1.0);
-        let tw = w + 2.0 * s + 4.0 + 2.0 * PAD;
+        let belly = (self.gh.v * 0.010).clamp(-2.5, 6.0) * sm(10.0, 60.0, h) + ripple;
+        let (left, pw, l) = self.frame_x();
         let th = h.max(REST_H) + belly.max(0.0) + 3.0;
-        let l = self.body_x();
-        let rt = self.rt.clone();
+        let rt: ID2D1RenderTarget = self.rt.cast().unwrap();
         let f = &self.fonts;
         unsafe {
             rt.BeginDraw();
             let bottom = self.bottom();
-            let ident = windows::Foundation::Numerics::Matrix3x2::identity();
+            let ident = Matrix3x2::identity();
             // At the bottom of the screen the drop rises from the edge: the shape is mirrored, the content is not.
-            if bottom { rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: 0.0, M32: th }); }
+            if bottom { rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: 0.0, M32: th }); }
             else { rt.SetTransform(&ident); }
             rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let solid = |c: Rgb, a: f32| rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a }, None).unwrap();
             let white = |a: f32| solid([1.0, 1.0, 1.0], a);
 
             // Body colour: the bright line at rest, a dark glassy bubble once it grows.
-            let k = sm(6.0, 28.0, h);
+            let k = sm(6.0, 40.0, h);
             let breath = if self.playing { 0.7 + 0.3 * self.bass.min(1.0) } else { 0.35 };
             let col = lerp3(self.line, self.bg, k);
             let alpha = (breath + (0.975 - breath) * k) * self.opts.opacity.clamp(0.3, 1.0);
-            let ld = l + (w - wd) / 2.0;
-            if let Some(g) = self.shape_path(ld, wd, h, r, s, taper, belly) {
+            if let Some(g) = self.shape_path(l, w, h, r, s, belly) {
                 rt.FillGeometry(&g, &solid(col, alpha), None);
                 // soft light on the upper part of the drop
                 if k > 0.05 {
@@ -733,64 +781,69 @@ impl Island {
                     rt.DrawGeometry(&g, &solid(self.line, 0.22 * k), 1.0, None);
                 }
             }
-            if bottom { rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2::translation(0.0, th - h)); }
-            rt.PushAxisAlignedClip(&rect(ld.max(l), 0.0, (ld + wd).min(l + w), h), D2D1_ANTIALIAS_MODE_ALIASED);
-            let text = |s: &str, fmt: &IDWriteTextFormat, x: f32, y: f32, wd: f32, hh: f32, a: f32| {
+            let top = if bottom { th - h } else { 0.0 };
+            rt.SetTransform(&Matrix3x2::translation(l, top));
+            rt.PushAxisAlignedClip(&rect(0.0, 0.0, w, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let text = |rt: &ID2D1RenderTarget, s: &str, fmt: &IDWriteTextFormat, x: f32, y: f32, wd: f32, hh: f32, a: f32| {
                 if s.is_empty() || a <= 0.004 { return; }
                 let t: Vec<u16> = s.encode_utf16().collect();
-                rt.DrawText(&t, fmt, &rect(l + x, y, l + x + wd, y + hh), &white(a), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                rt.DrawText(&t, fmt, &rect(x, y, x + wd, y + hh), &white(a), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             };
-            let cover = |x: f32, y: f32, size: f32, rad: f32, a: f32| {
-                if a <= 0.004 { return; }
-                let rr = rrect(l + x, y, l + x + size, y + size, rad);
+
+            // ---- cover: one element from the pill to the player ----
+            let (cx, cy, cs, cr) = self.cover_rect();
+            let ca = self.cov_a * sm(8.0, 40.0, h);
+            if ca > 0.004 {
+                let rr = rrect(cx, cy, cx + cs, cy + cs, cr);
                 match &self.cover {
                     Some(bmp) => {
                         let bb = rt.CreateBitmapBrush(bmp, None, None).unwrap();
-                        let bs = bmp.GetSize();
-                        let sc = size / bs.width;
-                        bb.SetTransform(&windows::Foundation::Numerics::Matrix3x2 { M11: sc, M12: 0.0, M21: 0.0, M22: sc, M31: l + x, M32: y });
-                        bb.SetOpacity(a);
+                        let sc = cs / bmp.GetSize().width;
+                        bb.SetTransform(&Matrix3x2 { M11: sc, M12: 0.0, M21: 0.0, M22: sc, M31: cx, M32: cy });
+                        bb.SetOpacity(ca);
                         rt.FillRoundedRectangle(&rr, &bb);
                     }
-                    None => rt.FillRoundedRectangle(&rr, &solid(self.line, 0.5 * a)),
+                    None => rt.FillRoundedRectangle(&rr, &solid(self.line, 0.5 * ca)),
                 }
+            }
+            // The texts follow the body's size and stay attached to the cover's right edge (`edge` in their layout).
+            let place = |size: Shape, edge: f32, lo: f32, hi: f32| {
+                let k = (w / size.w).min(h / size.h).clamp(lo, hi);
+                (l + cx + cs - edge * k, top + (h - size.h * k) / 2.0, k)
             };
 
             // ---- open player ----
-            let openness = sm(0.0, 1.0, (h - REST_H) / (OPEN.h - REST_H)).min(sm(0.55, 0.95, w / OPEN.w)); // wait for the drop to spread
+            let openness = ((h - REST_H) / (OPEN.h - REST_H)).min(w / OPEN.w).clamp(0.0, 1.0);
             let oa = self.open_a;
             if oa > 0.004 {
-                let a_cov = oa * sm(0.35, 0.75, openness);
-                let a_txt = oa * sm(0.5, 0.9, openness);
-                let a_ctl = oa * sm(0.65, 1.0, openness);
-                // "recent tracks" view: crossfades with the player (the cover stays)
+                // Texts first, then the controls; the recent tracks crossfade with both.
+                let (a_txt, a_ctl) = (oa * sm(0.25, 0.80, openness), oa * sm(0.40, 0.92, openness));
                 let hv = self.hist_t;
-                let a_txt = a_txt * (1.0 - hv);
-                let a_ctl = a_ctl * (1.0 - hv);
-                let pop = 0.86 + 0.14 * a_cov;
-                let cs = COVER * pop;
-                cover(18.0 + (COVER - cs) / 2.0, 22.0 + (COVER - cs) / 2.0, cs, 16.0, a_cov);
-                let rise = (1.0 - a_txt) * 6.0;
-                text(&self.title, &f.title, X0, 20.0 + rise, COL_W, 26.0, a_txt);
-                text(&self.artist, &f.artist, X0, 46.0 + rise, COL_W, 20.0, 0.7 * a_txt);
+                let a_btn = a_txt;
+                let oo = a_txt * hv;
+                let (a_txt, a_ctl) = (a_txt * (1.0 - hv), a_ctl * (1.0 - hv));
+                let blur = 1.0 - sm(0.1, 0.9, oa) * sm(0.35, 0.95, openness);
+                self.group(&rt, OPEN, place(OPEN, 18.0 + COVER, 0.45, 1.05), blur, |rt| {
+                text(rt, &self.title, &f.title, X0, 20.0, COL_W, 26.0, a_txt);
+                text(rt, &self.artist, &f.artist, X0, 46.0, COL_W, 20.0, 0.7 * a_txt);
                 // lyric line crossfade
                 let lt = self.lyric_t * self.lyric_t * (3.0 - 2.0 * self.lyric_t);
                 let show_ly = self.opts.show_lyrics;
-                if show_ly && lt < 1.0 { text(&self.lyric_old, &f.lyric, X0, 68.0 + rise - 6.0 * lt, COL_W, 20.0, 0.8 * a_txt * (1.0 - lt)); }
-                if show_ly { text(&self.lyric_shown, &f.lyric, X0, 68.0 + rise + 6.0 * (1.0 - lt), COL_W, 20.0, 0.8 * a_txt * lt); }
+                if show_ly && lt < 1.0 { text(rt, &self.lyric_old, &f.lyric, X0, 68.0 - 6.0 * lt, COL_W, 20.0, 0.8 * a_txt * (1.0 - lt)); }
+                if show_ly { text(rt, &self.lyric_shown, &f.lyric, X0, 68.0 + 6.0 * (1.0 - lt), COL_W, 20.0, 0.8 * a_txt * lt); }
 
                 // controls
-                let cy = 112.0 + (1.0 - a_ctl) * 6.0;
+                let cy = 112.0;
                 let hov = |hh: Hit| if self.hover == hh { 1.0 } else { 0.82 };
-                draw_icon(&rt, &self.factory, Icon::Prev, l + X0 + 17.0, cy, 15.0, &white(a_ctl * hov(Hit::Prev)));
+                draw_icon(rt, &self.factory, Icon::Prev, X0 + 17.0, cy, 15.0, &white(a_ctl * hov(Hit::Prev)));
                 let pr = if self.hover == Hit::Play { 20.5 } else { 19.0 };
-                rt.FillEllipse(&D2D1_ELLIPSE { point: pt(l + X0 + 62.0, cy), radiusX: pr, radiusY: pr }, &white(a_ctl));
+                rt.FillEllipse(&D2D1_ELLIPSE { point: pt(X0 + 62.0, cy), radiusX: pr, radiusY: pr }, &white(a_ctl));
                 let ic = solid([0.06, 0.06, 0.08], a_ctl);
-                draw_icon(&rt, &self.factory, if self.playing { Icon::Pause } else { Icon::Play }, l + X0 + 62.0 + if self.playing { 0.0 } else { 1.5 }, cy, 15.0, &ic);
-                draw_icon(&rt, &self.factory, Icon::Next, l + X0 + 107.0, cy, 15.0, &white(a_ctl * hov(Hit::Next)));
+                draw_icon(rt, &self.factory, if self.playing { Icon::Pause } else { Icon::Play }, X0 + 62.0 + if self.playing { 0.0 } else { 1.5 }, cy, 15.0, &ic);
+                draw_icon(rt, &self.factory, Icon::Next, X0 + 107.0, cy, 15.0, &white(a_ctl * hov(Hit::Next)));
                 if self.volume.is_some() && self.opts.show_volume {
-                    draw_icon(&rt, &self.factory, Icon::Speaker(self.vol), l + X0 + 168.0, cy, 13.0, &white(0.8 * a_ctl));
-                    let (vx, vw) = (l + X0 + 182.0, COL_W - 182.0);
+                    draw_icon(rt, &self.factory, Icon::Speaker(self.vol), X0 + 168.0, cy, 13.0, &white(0.8 * a_ctl));
+                    let (vx, vw) = (X0 + 182.0, COL_W - 182.0);
                     let th2 = if matches!(self.hover, Hit::Volume) || self.press == Hit::Volume { 3.0 } else { 2.0 };
                     rt.FillRoundedRectangle(&rrect(vx, cy - th2, vx + vw, cy + th2, th2), &white(0.22 * a_ctl));
                     rt.FillRoundedRectangle(&rrect(vx, cy - th2, vx + vw * self.vol, cy + th2, th2), &white(a_ctl));
@@ -803,74 +856,78 @@ impl Island {
                     let by = 140.0;
                     let hb = matches!(self.hover, Hit::Bar) || self.press == Hit::Bar;
                     let th2 = if hb { 3.0 } else { 2.0 };
-                    rt.FillRoundedRectangle(&rrect(l + X0, by - th2, l + X0 + COL_W, by + th2, th2), &white(0.22 * a_ctl));
-                    rt.FillRoundedRectangle(&rrect(l + X0, by - th2, l + X0 + COL_W * p, by + th2, th2), &solid(if hb { self.line } else { [1.0, 1.0, 1.0] }, a_ctl));
-                    if hb { rt.FillEllipse(&D2D1_ELLIPSE { point: pt(l + X0 + COL_W * p, by), radiusX: 6.0, radiusY: 6.0 }, &white(a_ctl)); }
+                    rt.FillRoundedRectangle(&rrect(X0, by - th2, X0 + COL_W, by + th2, th2), &white(0.22 * a_ctl));
+                    rt.FillRoundedRectangle(&rrect(X0, by - th2, X0 + COL_W * p, by + th2, th2), &solid(if hb { self.line } else { [1.0, 1.0, 1.0] }, a_ctl));
+                    if hb { rt.FillEllipse(&D2D1_ELLIPSE { point: pt(X0 + COL_W * p, by), radiusX: 6.0, radiusY: 6.0 }, &white(a_ctl)); }
                     let cur = p as f64 * self.dur;
                     if self.opts.show_times {
-                        text(&time_str(cur), &f.small, X0, 146.0, 80.0, 16.0, 0.6 * a_ctl);
-                        text(&format!("-{}", time_str(self.dur - cur)), &f.small_r, X0 + COL_W - 80.0, 146.0, 80.0, 16.0, 0.6 * a_ctl);
+                        text(rt, &time_str(cur), &f.small, X0, 146.0, 80.0, 16.0, 0.6 * a_ctl);
+                        text(rt, &format!("-{}", time_str(self.dur - cur)), &f.small_r, X0 + COL_W - 80.0, 146.0, 80.0, 16.0, 0.6 * a_ctl);
                     }
                 }
-            }
 
             // ---- recent tracks ----
-            if oa > 0.004 && self.history.len() > 1 {
-                let a_btn = oa * sm(0.5, 0.9, openness);
+            if self.history.len() > 1 {
                 let on = self.view_hist || self.hover == Hit::History;
-                let (bx, by) = (l + OPEN.w - 30.0, 26.0);
+                let (bx, by) = (OPEN.w - 30.0, 26.0);
                 if on { rt.FillEllipse(&D2D1_ELLIPSE { point: pt(bx, by), radiusX: 13.0, radiusY: 13.0 }, &white(0.12 * a_btn)); }
                 let b = white(if on { 0.95 } else { 0.55 } * a_btn);
                 rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(bx, by), radiusX: 7.0, radiusY: 7.0 }, &b, 1.5, None);
                 rt.DrawLine(pt(bx, by), pt(bx, by - 4.0), &b, 1.5, None);
                 rt.DrawLine(pt(bx, by), pt(bx + 3.0, by + 1.5), &b, 1.5, None);
-                let oo = self.open_a * sm(0.5, 0.9, openness) * self.hist_t;
                 if oo > 0.004 {
-                    text("Récemment joués", &f.small, X0, 18.0, COL_W - 40.0, 16.0, 0.6 * oo);
+                    text(rt, "Récemment joués", &f.small, X0, 18.0, COL_W - 40.0, 16.0, 0.6 * oo);
                     for (i, e) in self.history.iter().skip(1).take(HIST_ROWS).enumerate() {
                         let y = HIST_Y + i as f32 * HIST_ROW;
                         if self.hover == Hit::Row(i as u8) {
-                            rt.FillRoundedRectangle(&rrect(l + X0 - 6.0, y, l + X0 + COL_W + 6.0, y + HIST_ROW - 2.0, 7.0), &white(0.10 * oo));
+                            rt.FillRoundedRectangle(&rrect(X0 - 6.0, y, X0 + COL_W + 6.0, y + HIST_ROW - 2.0, 7.0), &white(0.10 * oo));
                         }
-                        text(&e.title, &f.peek_title, X0, y + 2.0, COL_W * 0.5, 20.0, oo);
-                        text(&e.artist, &f.peek_artist, X0 + COL_W * 0.52, y + 4.0, COL_W * 0.28, 18.0, 0.7 * oo);
-                        text(&crate::history::ago(e.at), &f.small_r, X0 + COL_W - 64.0, y + 5.0, 64.0, 16.0, 0.5 * oo);
+                        text(rt, &e.title, &f.peek_title, X0, y + 2.0, COL_W * 0.5, 20.0, oo);
+                        text(rt, &e.artist, &f.peek_artist, X0 + COL_W * 0.52, y + 4.0, COL_W * 0.28, 18.0, 0.7 * oo);
+                        text(rt, &crate::history::ago(e.at), &f.small_r, X0 + COL_W - 64.0, y + 5.0, 64.0, 16.0, 0.5 * oo);
                     }
                 }
             }
+                });
+            }
 
             // ---- new track ----
-            let pa = self.peek_a * sm(26.0, 48.0, h) * sm(0.6, 0.92, w / PEEK.w) * (1.0 - oa);
+            let pa = self.peek_a * sm(16.0, 48.0, h) * sm(0.35, 0.85, w / PEEK.w) * (1.0 - oa).powi(3);
             if pa > 0.004 {
-                cover(9.0, 8.0, 38.0, 11.0, pa);
-                text(&self.title, &f.peek_title, 56.0, 7.0, PEEK.w - 56.0 - 52.0, 20.0, pa);
-                text(&self.artist, &f.peek_artist, 56.0, 27.0, PEEK.w - 56.0 - 52.0, 18.0, 0.7 * pa);
-                // small equaliser
-                let b = solid(self.line, pa);
-                for (i, v) in self.spectrum.iter().enumerate() {
-                    let bh = 5.0 + 17.0 * v.min(1.0);
-                    let x = PEEK.w - 42.0 + i as f32 * 7.0;
-                    rt.FillRoundedRectangle(&rrect(l + x, 27.0 - bh / 2.0, l + x + 4.0, 27.0 + bh / 2.0, 2.0), &b);
-                }
+                // when it opens, the title grows towards the player's
+                self.group(&rt, PEEK, place(PEEK, 47.0, 0.4, 1.35), 1.0 - sm(0.1, 0.9, pa), |rt| {
+                    text(rt, &self.title, &f.peek_title, 56.0, 7.0, PEEK.w - 56.0 - 52.0, 20.0, pa);
+                    text(rt, &self.artist, &f.peek_artist, 56.0, 27.0, PEEK.w - 56.0 - 52.0, 18.0, 0.7 * pa);
+                    // small equaliser
+                    let b = solid(self.line, pa);
+                    for (i, v) in self.spectrum.iter().enumerate() {
+                        let bh = 5.0 + 17.0 * v.min(1.0);
+                        let x = PEEK.w - 42.0 + i as f32 * 7.0;
+                        rt.FillRoundedRectangle(&rrect(x, 27.0 - bh / 2.0, x + 4.0, 27.0 + bh / 2.0, 2.0), &b);
+                    }
+                });
             }
 
             // ---- volume ----
-            let va = self.vol_a * sm(24.0, 40.0, h) * sm(0.6, 0.92, w / VOLUME.w) * (1.0 - oa);
+            let va = self.vol_a * sm(14.0, 40.0, h) * sm(0.35, 0.85, w / VOLUME.w) * (1.0 - oa);
             if va > 0.004 {
-                draw_icon(&rt, &self.factory, Icon::Speaker(self.vol), l + 22.0, 22.0, 14.0, &white(va));
-                let (vx, vw) = (l + 42.0, 136.0);
-                rt.FillRoundedRectangle(&rrect(vx, 19.0, vx + vw, 25.0, 3.0), &white(0.22 * va));
-                rt.FillRoundedRectangle(&rrect(vx, 19.0, vx + vw * self.vol, 25.0, 3.0), &solid(self.line, va));
-                text(&format!("{}", (self.vol * 100.0).round() as i32), &f.small_r, 182.0, 14.0, 34.0, 16.0, 0.85 * va);
+                let k = (w / VOLUME.w).min(h / VOLUME.h).clamp(0.4, 1.2);
+                let at = (l + (w - VOLUME.w * k) / 2.0, top + (h - VOLUME.h * k) / 2.0, k);
+                self.group(&rt, VOLUME, at, 1.0 - sm(0.1, 0.9, va), |rt| {
+                    draw_icon(rt, &self.factory, Icon::Speaker(self.vol), 22.0, 22.0, 14.0, &white(va));
+                    let (vx, vw) = (42.0, 136.0);
+                    rt.FillRoundedRectangle(&rrect(vx, 19.0, vx + vw, 25.0, 3.0), &white(0.22 * va));
+                    rt.FillRoundedRectangle(&rrect(vx, 19.0, vx + vw * self.vol, 25.0, 3.0), &solid(self.line, va));
+                    text(rt, &format!("{}", (self.vol * 100.0).round() as i32), &f.small_r, 182.0, 14.0, 34.0, 16.0, 0.85 * va);
+                });
             }
             rt.PopAxisAlignedClip();
             if rt.EndDraw(None, None).is_err() { return; }
 
             // Resize the window to the shape and centre it on the top edge, in one call.
-            let pw = (tw.min(MAX_W) * self.scale).ceil() as i32;
+            let pw = pw.min((MAX_W * self.scale) as i32);
             let ph = (th.min(MAX_H) * self.scale).ceil() as i32;
             rt.SetTransform(&ident);
-            let left = (self.anchor_cx() - (self.body_x() + w / 2.0) * self.scale).round() as i32;
             let dst = POINT { x: left, y: if bottom { self.area.bottom - ph } else { self.area.top } };
             self.last_th = th.min(MAX_H);
             let src = POINT::default();
@@ -889,7 +946,7 @@ impl Island {
 enum Icon { Play, Pause, Prev, Next, Speaker(f32) }
 
 /// Media icons centred on (cx, cy), `size` high.
-fn draw_icon(rt: &ID2D1DCRenderTarget, fac: &ID2D1Factory, icon: Icon, cx: f32, cy: f32, size: f32, b: &ID2D1SolidColorBrush) {
+fn draw_icon(rt: &ID2D1RenderTarget, fac: &ID2D1Factory, icon: Icon, cx: f32, cy: f32, size: f32, b: &ID2D1SolidColorBrush) {
     unsafe {
         let poly = |pts: &[(f32, f32)]| {
             let Ok(g) = fac.CreatePathGeometry() else { return };
