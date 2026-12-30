@@ -609,7 +609,7 @@ impl Island {
         // Growing: a soft bounce, the width slightly ahead. Shrinking: longer and almost without bounce, the
         // height slightly ahead so that it goes through a pill. Speeds carry over when the target changes.
         if (target.h - self.tgt_h).abs() > 0.1 { self.grow = target.h > self.tgt_h; self.tgt_h = target.h; }
-        let ((rw, zw), (rh, zh)) = if self.grow { ((0.56, 0.80), (0.64, 0.78)) } else { ((0.66, 0.90), (0.58, 0.92)) };
+        let ((rw, zw), (rh, zh)) = if self.grow { ((0.47, 0.79), (0.54, 0.77)) } else { ((0.55, 0.90), (0.48, 0.92)) };
         self.gw.to(target.w, dt, rw, zw);
         self.gh.to(target.h, dt, rh, zh);
         self.gr.to(target.r, dt, rh, 0.95);
@@ -617,7 +617,7 @@ impl Island {
         self.gs.to(neck, dt, rh, 0.95);
         self.gh.x = self.gh.x.max(2.0);
         self.gw.x = self.gw.x.max(20.0);
-        let fade = |v: &mut f32, on: bool| ease(v, if on { 1.0 } else { 0.0 }, dt, if on { 0.12 } else { 0.085 });
+        let fade = |v: &mut f32, on: bool| ease(v, if on { 1.0 } else { 0.0 }, dt, if on { 0.10 } else { 0.07 });
         fade(&mut self.open_a, self.mode == Mode::Open);
         fade(&mut self.peek_a, self.mode == Mode::Peek);
         fade(&mut self.vol_a, self.mode == Mode::Volume);
