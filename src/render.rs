@@ -39,6 +39,7 @@ struct Globals {
     extra: [f32; 4],
     params: [[f32; 4]; 2],
     wave: [[[f32; 4]; 32]; 4], // 128 x float4, .x used
+    link: crate::link::Uniforms,
 }
 
 /// Per-effect settings in config.json "effects": (name, default, min, max), sent to the shader in this
@@ -414,7 +415,7 @@ impl Gpu {
 
     #[allow(clippy::too_many_arguments)]
     pub fn render(&mut self, s: &mut Surface, st: &EffectState, audio: &AudioState, intensity: f32, pal: &Palette,
-                  params: [f32; 8], lyrics: Option<LyricsFrame>, dt: f32) {
+                  params: [f32; 8], lyrics: Option<LyricsFrame>, link: crate::link::Uniforms, dt: f32) {
         let Some((_, ps)) = self.ps.clone() else { return };
         // Full-resolution back buffer while lyrics are on screen (crisp text), effect resolution otherwise.
         // The vinyl is always drawn at screen resolution: the cover must stay sharp.
@@ -441,6 +442,7 @@ impl Gpu {
             c_high: rgba(pal.highlight), c_shadow: if self.oled { [0.0, 0.0, 0.0, 1.0] } else { rgba(pal.shadow) },
             extra: [st.cover_angle, st.star_z, st.star_speed, if self.oled { 1.0 } else { 0.0 }],
             params: [[params[0], params[1], params[2], params[3]], [params[4], params[5], params[6], params[7]]],
+            link,
             ..Default::default()
         };
         for i in 0..N_BANDS { g.spec[i][0] = (audio.spectrum[i] * k).min(1.0); }
@@ -571,5 +573,98 @@ impl EffectState {
             }
             _ => {}
         }
+    }
+}
+
+/// Pictures of the link between the wallpaper and the island, rendered off screen:
+/// `WALL_SHEET=folder cargo test sheet -- --ignored` (raw BGRA files, size in their names).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activity::{Alert, Kind, Sym, Trail, BLUE, GREEN, RED};
+    use crate::link::{Body, Link, Moment};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    const W: u32 = 960;
+    const H: u32 = 600;
+    const SCREEN: RECT = RECT { left: 0, top: 0, right: 2880, bottom: 1800 };
+
+    fn pixels(gpu: &Gpu, s: &Surface) -> Vec<u8> {
+        unsafe {
+            let tex: ID3D11Texture2D = s.snap.as_ref().unwrap().GetResource().unwrap().cast().unwrap();
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut d);
+            (d.Usage, d.BindFlags, d.CPUAccessFlags, d.MiscFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0);
+            let mut st = None;
+            gpu.device.CreateTexture2D(&d, None, Some(&mut st)).unwrap();
+            let st = st.unwrap();
+            gpu.ctx.CopyResource(&st, &tex);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let mut out = Vec::new();
+            for y in 0..d.Height { out.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch) as usize), d.Width as usize * 4)); }
+            gpu.ctx.Unmap(&st, 0);
+            out
+        }
+    }
+
+    fn body(w: f32, h: f32) -> Body { Body { cx: 1440.0, half: w, h: h * 2.0, r: 56.0, edge: 0.0, bottom: false, scale: 2.0 } }
+
+    #[test]
+    #[ignore]
+    fn sheet() {
+        let dir = std::env::var("WALL_SHEET").expect("WALL_SHEET");
+        let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, W as i32, H as i32, None, None, None, None).unwrap() };
+        let mut gpu = Gpu::new().unwrap();
+        let mut surf = gpu.create_surface(hwnd, W, H, 1.0).unwrap();
+        let cover = std::env::var("WALL_COVER").ok().and_then(|p| std::fs::read(p).ok());
+        let pal = gpu.set_cover(cover.as_deref()).unwrap_or(Palette { bg: [0.05, 0.07, 0.13], main: [0.13, 0.32, 0.55], highlight: [0.85, 0.93, 1.0], shadow: [0.02, 0.08, 0.20], accent: [0.45, 0.30, 0.80] });
+        let other = Palette { bg: [0.12, 0.05, 0.04], main: [0.62, 0.22, 0.12], highlight: [1.0, 0.9, 0.7], shadow: [0.20, 0.05, 0.04], accent: [0.95, 0.55, 0.20] };
+        let mut audio = AudioState::default();
+        (audio.level, audio.bass, audio.mid, audio.treble, audio.bass_s, audio.mid_s, audio.energy) = (0.4, 0.4, 0.4, 0.3, 0.4, 0.45, 0.5);
+        for i in 0..128 { audio.wave[i / 4][i % 4] = (i as f32 * 0.21).sin() * 0.6; }
+        let (rest, open, pill) = (body(100.0, 5.0), body(400.0, 160.0), body(260.0, 37.0));
+        let al = |k, tint, trail| Moment::Alert(Alert::new(k, "x", Sym::Bell, tint, "").trail(trail));
+        let bat = |pct| Trail::Battery { pct, charging: true };
+        // name, effect, oled, moments (s, what), time of the picture, shape, ringing, transition
+        type Shot<'a> = (&'a str, &'a str, bool, Vec<(f32, Moment)>, f32, Body, Option<f32>, f32);
+        let mut shots: Vec<Shot> = Vec::new();
+        for (k, _) in EFFECTS { shots.push((k, k, false, vec![(0.0, Moment::Shape(155.0))], 0.45, open, None, 0.0)); }
+        for t in [0.12, 0.25, 0.5, 0.9, 1.5, 2.3] { shots.push(("open", "aurora", true, vec![(0.0, Moment::Shape(155.0))], t, open, None, 0.0)); }
+        for t in [0.4, 1.0, 2.0] { shots.push(("charge", "aurora", true, vec![(0.0, al(Kind::Battery, GREEN, bat(62)))], t, pill, None, 0.0)); }
+        for t in [0.3, 0.7] { shots.push(("usb", "ribbon", false, vec![(0.0, al(Kind::Drives, BLUE, Trail::None))], t, pill, None, 0.0)); }
+        shots.push(("ring", "aurora", true, vec![], 0.8, pill, Some(1.0), 0.0));
+        shots.push(("ring", "ribbon", false, vec![], 0.8, pill, Some(1.0), 0.0));
+        shots.push(("low", "aurora", true, vec![(0.0, al(Kind::Battery, RED, bat(10)))], 0.85, pill, None, 0.0));
+        shots.push(("offline", "ribbon", false, vec![(0.0, al(Kind::Network, RED, Trail::None))], 2.0, pill, None, 0.0));
+        shots.push(("online", "ribbon", false, vec![(0.0, al(Kind::Network, RED, Trail::None)), (2.0, al(Kind::Network, BLUE, Trail::None))], 2.5, pill, None, 0.0));
+        for t in [0.9, 0.7, 0.45, 0.2] { shots.push(("track", "ribbon", false, vec![], 0.5, pill, None, t)); }
+        shots.push(("rest", "aurora", true, vec![], 0.5, rest, None, 0.0));
+
+        for (n, (name, fx, oled, moments, at, b, ring, trans)) in shots.into_iter().enumerate() {
+            gpu.oled = oled;
+            gpu.set_effect(fx);
+            let mut link = Link::default();
+            link.strength = 1.0;
+            let (mut t, mut left) = (0.0f32, moments);
+            while t < at {
+                let now: Vec<Moment> = left.iter().filter(|m| m.0 <= t).map(|m| m.1.clone()).collect();
+                left.retain(|m| m.0 > t);
+                link.update(1.0 / 90.0, now, &b, ring, false);
+                t += 1.0 / 90.0;
+            }
+            let mut st = EffectState { time: 40.0, star_z: 0.3, star_speed: 0.02, cover_angle: 30.0, ..Default::default() };
+            st.update("lava", 0.01, &audio, 1.6);
+            let (params, _) = effect_params(&crate::config::Config::default(), fx);
+            let mut draw = |surf: &mut Surface, pal: &Palette, trans: f32| {
+                surf.trans = trans;
+                surf.want_snapshot = true;
+                let u = link.frame(&SCREEN, &b, trans);
+                gpu.render(surf, &st, &audio, 1.0, pal, params, None, u, 1.0 / 60.0);
+            };
+            if trans > 0.0 { draw(&mut surf, &pal, 0.0); draw(&mut surf, &other, trans); } else { draw(&mut surf, &pal, 0.0); }
+            std::fs::write(format!("{dir}/{n:02}_{name}_{fx}_{at:.2}_{trans:.2}_{}_{}_{}x{}.raw", b.half, b.h / 2.0, surf.w, surf.h), pixels(&gpu, &surf)).unwrap();
+        }
+        unsafe { let _ = DestroyWindow(hwnd); }
     }
 }

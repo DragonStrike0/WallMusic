@@ -93,6 +93,7 @@ Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoo
 | `island.show_lyrics` / `show_times` / `show_volume` | Éléments affichés dans l'encoche ouverte |
 | `island.pop_on_track` / `pop_on_volume` | Ouvertures automatiques : nouveau morceau, changement de volume |
 | `island.hide_windows_volume` | Masque la fenêtre de volume de Windows quand l'encoche montre le volume (`true` par défaut) |
+| `island.link` | Effet de l'encoche sur le fond d'écran, de 0 (coupé) à 2 (1 par défaut) |
 | `island.compact` | Garde une pastille (pochette, égaliseur) pendant la musique, à la place du trait (`false` par défaut) |
 | `island.timer_sound` | Sonnerie à la fin du minuteur |
 | `island.events.*` | Événements montrés : `battery`, `audio`, `privacy`, `network`, `drives`, `downloads` (activés), `caps_lock`, `notifications` (désactivés) |
@@ -111,6 +112,22 @@ Au repos, c'est un fin trait aux couleurs de la pochette, accroché au bord de l
 - **Sans musique** : elle s'ouvre sur l'heure, la date, la batterie (PC et casque Bluetooth) et le minuteur.
 - **Récemment joués** : le bouton horloge affiche les derniers morceaux. Un clic en lance la recherche dans le lecteur d'origine (Spotify, Deezer) ou sur YouTube, car Windows ne permet pas de rejouer directement un morceau passé dans une autre application. L'historique est gardé dans `history.json`.
 - **Gestes** : clic sur le trait = lecture/pause, molette = volume, clic molette = morceau suivant, clic droit = menu.
+
+### Le fond d'écran répond
+
+L'encoche et le fond ne font qu'un : l'image s'écarte autour d'elle comme de l'eau, et ce qui s'y passe se propage sur tout l'écran.
+
+| Dans l'encoche | Sur le fond |
+|---|---|
+| Elle s'ouvre, change de forme, une bulle se détache | Une onde part d'elle et traverse l'image |
+| Nouveau morceau | Les nouvelles couleurs se répandent depuis l'encoche, comme de l'encre |
+| Chargeur branché | Une lueur verte monte jusqu'au niveau de la batterie |
+| Batterie faible | Deux respirations rouges sur les bords |
+| Fin du minuteur | Les bords pulsent en orange tant qu'il sonne |
+| Plus d'Internet | Les couleurs s'éteignent (20 s au plus) et reviennent en vague avec la connexion |
+| Autres événements | Une onde de leur couleur |
+
+Tout se fait dans le shader de l'effet affiché, sans passe supplémentaire : rien n'est calculé quand rien ne bouge. Si les animations de Windows sont désactivées, seules les lueurs restent. Réglage : « Effet sur le fond », ou `island.link`.
 
 ### Minuteur
 
@@ -168,6 +185,8 @@ src/
   render.rs      rendu Direct3D 11 + paroles Direct2D
   shaders/       effets en HLSL
   island.rs      encoche au bord de l'écran : vues, mouvements, souris
+  link.rs        lien entre l'encoche et le fond (ondes, lueurs)
+  popups.rs      masque la fenêtre de volume de Windows à son ouverture
   activity.rs    file des alertes, minuteur, règles de la batterie
   system.rs      surveillance de Windows (batterie, son, micro, réseau, disques, téléchargements)
   draw.rs        icônes, anneaux, batterie, chiffres de l'encoche
@@ -185,4 +204,5 @@ Options de test :
 - `--quit-after N` le ferme au bout de N secondes ;
 - `--demo-lyrics` affiche le fond au premier plan avec de fausses paroles, pour juger le rendu ;
 - `--demo-island [N]` fait passer l'encoche par tous ses états, à partir de la seconde N ;
-- `--test-mouse` remplace la position de la souris par celle reçue en messages, pour tester le survol.
+- `--test-mouse` remplace la position de la souris par celle reçue en messages, pour tester le survol ;
+- `WALL_SHEET=dossier cargo test sheet -- --ignored` rend hors écran des images de l'effet de l'encoche sur le fond.

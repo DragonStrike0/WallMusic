@@ -29,6 +29,7 @@ const ID_ISL_SHOW: i32 = 50;
 const ID_ISL_POS: i32 = 51;
 const ID_ISL_SCALE: i32 = 52;
 const ID_ISL_OPACITY: i32 = 53;
+const ID_ISL_LINK: i32 = 55;
 const ID_ISL_CHECKS: i32 = 90; // 90..97
 const ID_LYR: i32 = 60;
 const ID_LYR_WALL: i32 = 61;
@@ -63,9 +64,9 @@ const EVENT_CHECKS: [&str; 9] = ["Batterie et chargeur", "Casque et sortie audio
                                  "Notifications de Windows (texte affiché)", "Son à la fin du minuteur"];
 
 /// Slider ranges: (id, min, max)
-const RANGES: [(i32, f32, f32); 7] = [
+const RANGES: [(i32, f32, f32); 8] = [
     (ID_INTENSITY, 0.3, 2.0), (ID_SPEED, 0.3, 2.0), (ID_SAT, 0.0, 2.0), (ID_BRI, 0.5, 1.5),
-    (ID_ISL_SCALE, 0.7, 1.5), (ID_ISL_OPACITY, 0.3, 1.0), (ID_LYR_SIZE, 24.0, 80.0),
+    (ID_ISL_SCALE, 0.7, 1.5), (ID_ISL_OPACITY, 0.3, 1.0), (ID_LYR_SIZE, 24.0, 80.0), (ID_ISL_LINK, 0.0, 2.0),
 ];
 
 fn param_label(name: &str) -> &'static str {
@@ -118,7 +119,7 @@ pub fn open(cfg: &Config, icon: HICON, max_hz: u32) {
         let dpi = GetDpiForSystem().max(96);
         let s = |v: i32| v * dpi as i32 / 96;
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut r = RECT { left: 0, top: 0, right: s(1072), bottom: s(504) };
+        let mut r = RECT { left: 0, top: 0, right: s(1072), bottom: s(536) };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi);
         let (ww, wh) = (r.right - r.left, r.bottom - r.top);
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
@@ -225,14 +226,15 @@ unsafe fn build(h: HWND, font: HFONT, dpi: u32, max_hz: u32) {
     // Middle column
     let x = 368;
     let mut y = 10;
-    group("Encoche", x, y, 350);
+    group("Encoche", x, y, 382);
     check("Afficher l'encoche", ID_ISL_SHOW, x, y + 22);
     let pos: Vec<&str> = POSITIONS.iter().map(|p| p.1).collect();
     label("Position", 0, x, y + 54); combo(ID_ISL_POS, &pos, x, y + 52);
     label("Taille", 0, x, y + 86); slider(ID_ISL_SCALE, x, y + 84);
     label("Opacité", 0, x, y + 118); slider(ID_ISL_OPACITY, x, y + 116);
-    for (i, t) in ISLAND_CHECKS.iter().enumerate() { check(t, ID_ISL_CHECKS + i as i32, x, y + 148 + i as i32 * 24); }
-    y += 360;
+    label("Effet sur le fond", 0, x, y + 150); slider(ID_ISL_LINK, x, y + 148);
+    for (i, t) in ISLAND_CHECKS.iter().enumerate() { check(t, ID_ISL_CHECKS + i as i32, x, y + 180 + i as i32 * 24); }
+    y += 392;
     group("Paroles", x, y, 118);
     check("Paroles synchronisées", ID_LYR, x, y + 22);
     check("Sur le fond d'écran", ID_LYR_WALL, x, y + 48);
@@ -250,8 +252,8 @@ unsafe fn build(h: HWND, font: HFONT, dpi: u32, max_hz: u32) {
     check("Pochettes haute définition (Deezer, iTunes)", ID_HD, x, y + 70);
     check("Mises à jour automatiques", ID_UPDATES, x, y + 94);
     check("Mode OLED (noirs purs, anti-marquage)", ID_OLED, x, y + 118);
-    button("Ouvrir config.json", ID_OPEN_CFG, x, 460, 160);
-    button("Fermer", ID_CLOSE, x + 220, 460, 116);
+    button("Ouvrir config.json", ID_OPEN_CFG, x, 492, 160);
+    button("Fermer", ID_CLOSE, x + 220, 492, 116);
 }
 
 /// Puts the config values into the controls (no notification is sent for these messages).
@@ -288,6 +290,7 @@ unsafe fn fill(h: HWND, cfg: &Config) {
     set_sel(ID_ISL_POS, POSITIONS.iter().position(|p| p.0 == o.position).unwrap_or(0));
     set_slider(ID_ISL_SCALE, o.scale);
     set_slider(ID_ISL_OPACITY, o.opacity);
+    set_slider(ID_ISL_LINK, o.link);
     for (i, on) in [o.show_lyrics, o.show_times, o.show_volume, o.pop_on_track, o.pop_on_volume, o.screen == "mouse", o.compact, o.hide_windows_volume].into_iter().enumerate() {
         set_check(ID_ISL_CHECKS + i as i32, on);
     }
@@ -367,6 +370,7 @@ unsafe fn on_change(h: HWND, id: i32) {
             ID_ISL_POS => c.island.position = POSITIONS[sel(id).min(POSITIONS.len() - 1)].0.into(),
             ID_ISL_SCALE => c.island.scale = val(id),
             ID_ISL_OPACITY => c.island.opacity = val(id),
+            ID_ISL_LINK => c.island.link = val(id),
             i if (ID_ISL_CHECKS..ID_ISL_CHECKS + 8).contains(&i) => {
                 let on = checked(i);
                 let o = &mut c.island;

@@ -219,19 +219,28 @@ pub fn foreground_fullscreen(m: &RECT, own: HWND) -> bool {
     }
 }
 
-/// Hides Windows' own volume popup while the island shows the volume. It is a small window of Explorer, of the
-/// same class as Alt+Tab (which covers the screen); Explorer shows it again by itself at the next change.
-pub fn hide_volume_popup(m: &RECT) {
+/// Windows' own volume (and brightness) popup: a small window of Explorer, of the same class as Alt+Tab, which
+/// covers the screen.
+pub fn is_volume_popup(h: HWND) -> bool {
+    if class_name(h) != "XamlExplorerHostIslandWindow" { return false; }
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() { return false; }
+        let m = mi.rcMonitor;
+        (r.right - r.left) * 2 < m.right - m.left && (r.bottom - r.top) * 4 < m.bottom - m.top
+    }
+}
+
+/// Hides it if it is already open (see popups.rs for the moment it opens).
+pub fn hide_volume_popup() {
     unsafe {
         let mut prev = HWND::default();
         for _ in 0..20 {
             let Ok(h) = FindWindowExW(None, prev, w!("XamlExplorerHostIslandWindow"), None) else { return };
             if h.is_invalid() { return; }
             prev = h;
-            let mut r = RECT::default();
-            if !IsWindowVisible(h).as_bool() || GetWindowRect(h, &mut r).is_err() { continue; }
-            let small = (r.right - r.left) * 2 < m.right - m.left && (r.bottom - r.top) * 4 < m.bottom - m.top;
-            if small { let _ = ShowWindowAsync(h, SW_HIDE); }
+            if IsWindowVisible(h).as_bool() && is_volume_popup(h) { let _ = ShowWindowAsync(h, SW_HIDE); }
         }
     }
 }

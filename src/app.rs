@@ -69,6 +69,7 @@ struct App {
     gpu: Gpu,
     screens: Vec<Screen>,
     island: Island,
+    link: crate::link::Link,
     menu_pending: bool,
     /// Test/showcase: fake lyrics (--demo-lyrics), and a window of this size instead of the screen (--size WxH).
     fake_lyrics: bool,
@@ -400,6 +401,8 @@ impl App {
                 self.island.set_cover(cover.as_deref().map(|v| v.as_slice()));
                 self.cover_pal = pal;
                 self.apply_theme();
+                // the new colours spread from the island: the picture under the old one has them at once
+                if self.link.on() { self.pal = self.pal_target.clone(); }
             }
             None => {}
         }
@@ -458,6 +461,7 @@ impl App {
             for (i, (k, label)) in ISLAND_POS.iter().enumerate() { add(s, 600 + i, label, self.cfg.island.position == *k); }
             let _ = AppendMenuW(s, MF_SEPARATOR, 0, PCWSTR::null());
             let o = &self.cfg.island;
+            add(s, 618, "Relier le fond d'écran à l'encoche", o.link > 0.0);
             add(s, 616, "Garder la pastille pendant la musique", o.compact);
             add(s, 610, "Paroles dans l'encoche", o.show_lyrics);
             add(s, 611, "Temps écoulé / restant", o.show_times);
@@ -536,7 +540,7 @@ impl App {
             631 => self.island.cancel_timer(),
             632 => { self.cfg.island.timer_sound = !self.cfg.island.timer_sound; self.save_cfg(); }
             640..=649 if id - 640 < TIMERS.len() => self.island.start_timer(TIMERS[id - 640] as f64 * 60.0),
-            610..=617 => {
+            610..=618 => {
                 let o = &mut self.cfg.island;
                 match id {
                     610 => o.show_lyrics = !o.show_lyrics,
@@ -545,6 +549,7 @@ impl App {
                     613 => o.pop_on_track = !o.pop_on_track,
                     614 => o.pop_on_volume = !o.pop_on_volume,
                     616 => o.compact = !o.compact,
+                    618 => o.link = if o.link > 0.0 { 0.0 } else { 1.0 },
                     617 => o.hide_windows_volume = !o.hide_windows_volume,
                     _ => o.screen = if o.screen == "mouse" { "primary".into() } else { "mouse".into() },
                 }
@@ -837,6 +842,12 @@ impl App {
             self.next_card = now + wait;
             for act in self.island.take_actions() { self.island_action(act); }
         }
+        let was = self.link.moving();
+        self.link.strength = if self.cfg.card.visible { self.cfg.island.link.clamp(0.0, 2.0) } else { 0.0 };
+        let (moments, body) = (self.island.take_moments(), self.island.body());
+        self.link.update(dt, moments, &body, self.island.ringing(), self.island.is_calm());
+        if !was && self.link.moving() { self.next_frame = now; } // the wallpaper may be idling
+
         // A newly chosen effect finished compiling in the background: crossfade to it.
         if self.gpu.effect_ready() { self.begin_change(Change::Effect); }
 
@@ -864,15 +875,16 @@ impl App {
                 let aspect = s.surf.w as f32 / s.surf.h as f32;
                 s.fx.playing = snap.playing;
                 s.fx.update(&key, fdt.max(dt) * speed, &self.astate, aspect);
-                if s.surf.trans > 0.0 { s.surf.trans = (s.surf.trans - fdt.max(dt) / 0.8).max(0.0); }
+                if s.surf.trans > 0.0 { s.surf.trans = (s.surf.trans - fdt.max(dt) / if self.link.on() { 1.2 } else { 0.8 }).max(0.0); }
                 let frame = show.then(|| LyricsFrame { id: self.lyr.0, lines: &self.lyr.1, cur: cur_idx,
                     family: &self.cfg.text.font_family_lyrics, size: self.cfg.text.wallpaper_lyrics_size });
-                self.gpu.render(&mut s.surf, &s.fx, &self.astate, self.cfg.general.intensity, &self.pal, params, frame, fdt.max(dt));
+                let link = self.link.frame(&s.rect, &body, s.surf.trans);
+                self.gpu.render(&mut s.surf, &s.fx, &self.astate, self.cfg.general.intensity, &self.pal, params, frame, link, fdt.max(dt));
                 drawn = true;
                 self.frames += 1;
             }
             if self.pending.is_some() { self.apply_change(); }
-            let rate = if !drawn { 4.0 } else if idle { fps.min(20.0) } else { fps };
+            let rate = if !drawn { 4.0 } else if idle && !self.link.moving() { fps.min(20.0) } else { fps };
             self.next_frame += Duration::from_secs_f32(1.0 / rate);
             if self.next_frame < now { self.next_frame = now + Duration::from_secs_f32(0.5 / rate); }
         }
@@ -952,7 +964,7 @@ pub fn run() {
 
         let now = Instant::now();
         let mut app = App {
-            cfg, events_rx, status, caps: GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0, ringing: None, gpu, screens: Vec::new(), island, menu_pending: false, fake_lyrics: args.iter().any(|a| a == "--demo-lyrics"),
+            cfg, events_rx, status, caps: GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0, ringing: None, gpu, screens: Vec::new(), island, link: Default::default(), menu_pending: false, fake_lyrics: args.iter().any(|a| a == "--demo-lyrics"),
             frame_size: args.iter().position(|a| a == "--size").and_then(|i| args.get(i + 1))
                 .and_then(|v| v.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))), upd: Default::default(), next_update_check: now + Duration::from_secs(30), upd_notified: false, power: crate::power::source(), max_hz: crate::power::max_refresh(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
             lyr_slot: Arc::new(Mutex::new(None)), art_slot: Arc::new(Mutex::new(None)), art: None, lyr: (0, Vec::new()), lyr_due: None,

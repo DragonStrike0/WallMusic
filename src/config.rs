@@ -61,6 +61,8 @@ pub struct IslandCfg {
     pub hide_windows_volume: bool,
     /// Keep the pill (cover and equaliser) while music plays, instead of the thin line
     pub compact: bool,
+    /// The wallpaper answers the island (waves, light): 0 = off, 1 = normal, up to 2
+    pub link: f32,
     /// Sound at the end of the timer
     pub timer_sound: bool,
     pub events: Events,
@@ -90,7 +92,7 @@ impl Default for IslandCfg {
     fn default() -> Self {
         Self { position: "top".into(), screen: "primary".into(), scale: 1.0, opacity: 1.0, open_delay_ms: 150,
                show_lyrics: true, show_times: true, show_volume: true, pop_on_track: true, pop_on_volume: true, hide_windows_volume: true,
-               compact: false, timer_sound: true, events: Events::default() }
+               compact: false, link: 1.0, timer_sound: true, events: Events::default() }
     }
 }
 

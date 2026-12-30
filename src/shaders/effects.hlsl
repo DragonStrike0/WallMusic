@@ -11,6 +11,15 @@ cbuffer Globals : register(b0)
     float4 extra;                                      // x: cover angle, y: star depth
     float4 p0;       float4 p1;                        // per-effect settings (render::EFFECT_PARAMS)
     float4 wave[128];                                  // .x: oscilloscope waveform, about -1..1
+    // The island (link.rs), in logical px of this screen
+    float4 isl;                                        // centre x, half width, height, corner radius
+    float4 lnk;                                        // screen size, 1 = it hangs from the bottom, 1 = something to draw
+    float4 wav[6];                                     // waves: centre x, half width of the source, age (s), amplitude
+    float4 wcol[6];                                    // colour of the crest, strength
+    float4 tide;     float4 tide2;                     // colour, level 0..1; opacity, phase, strength of the push
+    float4 edge;                                       // light along the edges of the screen
+    float4 drain;                                      // colour lost, radius within which it is back
+    float4 reveal;                                     // transition: 1 = spreads from the island, radius of the front
 };
 
 Texture2D tex_cover : register(t0);   // sharp cover, mipmapped (vinyl)
@@ -40,10 +49,97 @@ float fbm(float2 p)
     return v;
 }
 float3 over(float3 dst, float3 src, float a) { return lerp(dst, src, saturate(a)); }
+
+// ---------------------------------------------------------------- The island and the picture
+static float2 g_p = 0;                             // this pixel, logical px
+static float3 g_light = 0;                         // light on the crests of the waves
+static float g_shade = 1;                          // contact shadow of the island
+static float g_soft = 1;                           // how much the picture bends (a record is not water)
+
+// Distance and direction from the island's edge (a segment, so that the waves have its shape before they get round).
+float2 away(float2 p, float cx, float hw, out float r)
+{
+    float2 v = float2(p.x - cx, p.y - lnk.z * lnk.y);
+    v.x = sign(v.x) * max(abs(v.x) - hw, 0.0);
+    r = length(v);
+    return v / max(r, 0.001);
+}
+
+// Every effect draws the picture at the position this returns: it gives way around the island like water around
+// a drop, and swells where a wave passes. No extra pass, and nothing to compute when nothing happens.
+float4 bend(float4 pos)
+{
+    [branch] if (lnk.w < 0.5) return pos;
+    float2 k = lnk.xy / res;
+    float2 p = pos.xy * k, o = 0;
+    g_p = p;
+    float push = min(0.26 * isl.z, 38.0) * tide2.z * g_soft;
+    if (push > 0.05)
+    {
+        float2 v = p - float2(isl.x, lnk.z * lnk.y);
+        float2 q = abs(v) - float2(isl.y, isl.z) + isl.w;
+        float2 m = max(q, 0.0);
+        float d = max(length(m) + min(max(q.x, q.y), 0.0) - isl.w, 0.0);
+        o -= sign(v) * m / max(length(m), 0.001) * push * exp(-d / 85.0);
+        g_shade = 1.0 - 0.45 * saturate(push / 30.0) * exp(-d / 34.0);
+    }
+    [loop] for (int i = 0; i < 6; i++)
+    {
+        if (wav[i].w <= 0.0) continue;
+        float r, age = wav[i].z;
+        float2 n = away(p, wav[i].x, wav[i].y, r);
+        float x = r - 950.0 * age, w = 60.0 + 75.0 * age;
+        float e = exp(-x * x / (w * w));
+        if (e < 0.004) continue;
+        e *= exp(-0.95 * age);                     // it dies out, and gets longer
+        float ph = x / (22.0 + 13.0 * age);
+        o -= n * wav[i].w * e * sin(ph) * g_soft;
+        // light on the water: uneven, sharper on the crest; a plain wave takes the colours of the picture
+        float crest = saturate(cos(ph)) * e;
+        float uneven = 0.25 + 1.1 * noise(p / 130.0 + float2(age * 0.8, i * 7.0));
+        float3 tint = min(wcol[i].r, min(wcol[i].g, wcol[i].b)) > 0.9 ? lerp(c_accent.rgb, c_high.rgb, 0.3) : wcol[i].rgb;
+        g_light += tint * wcol[i].a * uneven * (0.7 * crest * crest * crest + 0.3 * e * e);
+    }
+    return float4((p + o) / k, pos.zw);
+}
+
+float3 link_light(float3 c)
+{
+    c = saturate(c * g_shade);
+    if (drain.x > 0.0)
+    {
+        float r;
+        away(g_p, isl.x, isl.y, r);
+        float grey = dot(c, float3(0.30, 0.59, 0.11)) * 0.85;
+        c = lerp(c, grey, drain.x * smoothstep(drain.y - 170.0, drain.y + 30.0, r));
+    }
+    c *= 1.0 + 2.2 * max(g_light.r, max(g_light.g, g_light.b));
+    float3 l = g_light * 0.75;
+    if (tide2.x > 0.0)
+    {
+        // a level of light that rises from the bottom, with a living surface
+        float surf = lnk.y * (1.0 - tide.w) + 7.0 * sin(g_p.x / 97.0 + tide2.y * 2.1) + 4.0 * sin(g_p.x / 41.0 - tide2.y * 3.3);
+        float d = g_p.y - surf;
+        float glint = 0.35 + 1.1 * noise(float2(g_p.x / 160.0 - tide2.y * 0.5, tide2.y * 0.3));
+        float a = smoothstep(-9.0, 9.0, d) * (0.04 + 0.22 * exp(-max(d, 0.0) / 150.0))
+                + glint * (0.16 * exp(-d * d / 50.0) + 0.17 * exp(-abs(d) / 34.0));
+        l += tide.rgb * a * tide2.x;
+    }
+    if (edge.a > 0.0)
+    {
+        float2 b = min(g_p, lnk.xy - g_p);
+        float d = min(b.x, b.y) - 12.0 * exp(-abs(b.x - b.y) / 60.0) * step(max(b.x, b.y), 200.0);
+        float alive = 0.82 + 0.18 * sin((g_p.x - g_p.y) / 210.0 + tide2.y * 1.7);
+        l += edge.rgb * edge.a * alive * (0.42 * exp(-max(d, 0.0) / 20.0) + 0.38 * exp(-max(d, 0.0) / 95.0));
+    }
+    return 1.0 - (1.0 - c) * (1.0 - saturate(l));
+}
+
 // Final colour. OLED mode (extra.w): near-black becomes true black, so those pixels are switched off.
 float4 finish(float3 c)
 {
     c = saturate(c);
+    [branch] if (lnk.w > 0.5) c = link_light(c);
     if (extra.w > 0.5)
     {
         float m = max(c.r, max(c.g, c.b));
@@ -66,8 +162,9 @@ float4 ribbon_grad(float g)
     return lerp(m, s, (g - 0.6) / 0.4);
 }
 
-float4 ps_ribbon(float4 pos : SV_Position) : SV_Target
+float4 ps_ribbon(float4 raw : SV_Position) : SV_Target
 {
+    float4 pos = bend(raw);
     float2 q = pos.xy / res.y * 1080.0;           // reference pixels (height 1080)
     float px = 1080.0 / res.y;                     // one screen pixel in reference units (anti-aliasing)
     float3 col = c_bg.rgb;
@@ -97,8 +194,9 @@ float4 ps_ribbon(float4 pos : SV_Position) : SV_Target
 }
 
 // ---------------------------------------------------------------- Lave
-float4 ps_lava(float4 pos : SV_Position) : SV_Target
+float4 ps_lava(float4 raw : SV_Position) : SV_Target
 {
+    float4 pos = bend(raw);
     float2 q = pos.xy / res.y * 1080.0;
     float3 col = c_bg.rgb;
     [unroll] for (int i = 0; i < 6; i++)
@@ -115,8 +213,9 @@ float4 ps_lava(float4 pos : SV_Position) : SV_Target
 }
 
 // ---------------------------------------------------------------- Pochette floutée
-float4 ps_cover(float4 pos : SV_Position) : SV_Target
+float4 ps_cover(float4 raw : SV_Position) : SV_Target
 {
+    float4 pos = bend(raw);
     float2 uv = pos.xy / res;
     float3 col;
     if (cover_ok > 0.5)
@@ -161,8 +260,10 @@ float2 tonearm(float2 p, float2 piv, float2 tip, float m)
     return float2(min(metal, dark), dark < metal ? 1.0 : 0.0);
 }
 
-float4 ps_vinyl(float4 pos : SV_Position) : SV_Target
+float4 ps_vinyl(float4 raw : SV_Position) : SV_Target
 {
+    g_soft = 0.12;
+    float4 pos = bend(raw);
     float m = min(res.x, res.y);
     float2 c = res * 0.5;
     float2 d = pos.xy - c;
@@ -242,8 +343,9 @@ float4 ps_vinyl(float4 pos : SV_Position) : SV_Target
 }
 
 // ---------------------------------------------------------------- Champ d'étoiles
-float4 ps_starfield(float4 pos : SV_Position) : SV_Target
+float4 ps_starfield(float4 raw : SV_Position) : SV_Target
 {
+    float4 pos = bend(raw);
     float2 c = res * 0.5;
     float2 p = (pos.xy - c) / res.y;               // centred, height = 1
     float3 col = c_bg.rgb;
@@ -276,8 +378,9 @@ float4 ps_starfield(float4 pos : SV_Position) : SV_Target
 }
 
 // ---------------------------------------------------------------- Aurore boréale
-float4 ps_aurora(float4 pos : SV_Position) : SV_Target
+float4 ps_aurora(float4 raw : SV_Position) : SV_Target
 {
+    float4 pos = bend(raw);
     float2 uv = float2(pos.x / res.x, 1.0 - pos.y / res.y);
     float2 p = uv; p.x *= res.x / res.y;
     float3 col = c_bg.rgb * (0.6 + 0.6 * uv.y);
@@ -302,8 +405,9 @@ float4 ps_aurora(float4 pos : SV_Position) : SV_Target
 }
 
 // ---------------------------------------------------------------- Nébuleuse liquide (calm version)
-float4 ps_nebula(float4 pos : SV_Position) : SV_Target
+float4 ps_nebula(float4 raw : SV_Position) : SV_Target
 {
+    float4 pos = bend(raw);
     float2 uv = float2(pos.x / res.x, 1.0 - pos.y / res.y);
     float2 p = uv - 0.5; p.x *= res.x / res.y;
     p *= p0.x;                                     // zoom
@@ -331,8 +435,9 @@ float wave_at(float x)
     return v + (1.0 - saturate(level * 25.0)) * 0.07 * sin(x * 14.0 + time * 1.6) * sin(x * 3.1 - time * 0.7);
 }
 
-float4 ps_scope(float4 pos : SV_Position) : SV_Target
+float4 ps_scope(float4 raw : SV_Position) : SV_Target
 {
+    float4 pos = bend(raw);
     float2 uv = pos.xy / res;
     float3 col = c_bg.rgb * 0.6;
     // faint measuring grid
@@ -355,7 +460,7 @@ float4 ps_scope(float4 pos : SV_Position) : SV_Target
     float d2 = abs(pos.y - Y2) / sqrt(1.0 + sl * sl * 0.3);
     col += c_main.rgb * exp(-d2 / (th * 5.0 + 1.0)) * 0.3;
     col *= 1.0 - 0.5 * length(uv - 0.5);
-    col *= 0.95 + 0.05 * sin(pos.y * PI);         // scanlines
+    col *= 0.95 + 0.05 * sin(raw.y * PI);          // scanlines
     return finish(col);
 }
 
@@ -363,7 +468,21 @@ float4 ps_scope(float4 pos : SV_Position) : SV_Target
 float4 ps_blend(float4 pos : SV_Position) : SV_Target
 {
     float a = trans * trans * (3.0 - 2.0 * trans);
-    return float4(tex_snap.Sample(smp, pos.xy / res).rgb, a);  // the snapshot may have another size
+    float3 c = tex_snap.Sample(smp, pos.xy / res).rgb;         // the snapshot may have another size
+    if (reveal.x > 0.5)
+    {
+        // the new picture spreads from the island like ink in water
+        float2 p = pos.xy * lnk.xy / res;
+        float r;
+        away(p, isl.x, isl.y, r);
+        r += 70.0 * (noise(p / 150.0) - 0.5) + 22.0 * (noise(p / 47.0 + 9.0) - 0.5);
+        float x = r - reveal.y;
+        a = smoothstep(-90.0, 70.0, x);
+        float rim = exp(-(x + 20.0) * (x + 20.0) / 1500.0) * 0.30 * saturate(trans * 4.0);
+        c = lerp(c, c_accent.rgb, rim);
+        a = max(a, rim);
+    }
+    return float4(c, a);
 }
 
 // ---------------------------------------------------------------- Upscale of the effect to screen resolution
