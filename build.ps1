@@ -5,6 +5,8 @@ $ErrorActionPreference = "Stop"
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 Push-Location $PSScriptRoot
 try {
+    # Rust keeps source paths in its error messages: without this the exe would contain the name of the Windows account.
+    $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$PSScriptRoot=WallMusic"
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     $dist = Join-Path $PSScriptRoot "dist"
