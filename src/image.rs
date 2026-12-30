@@ -200,9 +200,3 @@ pub fn themed(cover: Option<&Palette>, t: &crate::config::Theme) -> Palette {
     let adj = |c: Rgb| { let (h, s, v) = to_hsv(c); from_hsv(h, (s * sat).min(1.0), (v * bri).min(1.0)) };
     Palette { bg: adj(base.bg), main: adj(base.main), highlight: adj(base.highlight), shadow: adj(base.shadow), accent: adj(base.accent) }
 }
-
-/// Card background: the main colour, kept dark enough for white text.
-pub fn card_color(main: Rgb) -> Rgb {
-    let (h, s, v) = to_hsv(main);
-    from_hsv(h, s, v.min(0.42))
-}

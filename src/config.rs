@@ -57,11 +57,38 @@ pub struct IslandCfg {
     pub show_volume: bool,
     pub pop_on_track: bool,
     pub pop_on_volume: bool,
+    /// Keep the pill (cover and equaliser) while music plays, instead of the thin line
+    pub compact: bool,
+    /// Sound at the end of the timer
+    pub timer_sound: bool,
+    pub events: Events,
+}
+
+/// What Windows is doing, shown for a moment in the island.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct Events {
+    pub battery: bool,
+    pub audio: bool,
+    /// Microphone and camera in use (alert and dot)
+    pub privacy: bool,
+    pub network: bool,
+    pub drives: bool,
+    pub downloads: bool,
+    pub caps_lock: bool,
+    /// Windows notifications (off: Windows already shows them)
+    pub notifications: bool,
+}
+impl Default for Events {
+    fn default() -> Self {
+        Self { battery: true, audio: true, privacy: true, network: true, drives: true, downloads: true, caps_lock: false, notifications: false }
+    }
 }
 impl Default for IslandCfg {
     fn default() -> Self {
         Self { position: "top".into(), screen: "primary".into(), scale: 1.0, opacity: 1.0, open_delay_ms: 150,
-               show_lyrics: true, show_times: true, show_volume: true, pop_on_track: true, pop_on_volume: true }
+               show_lyrics: true, show_times: true, show_volume: true, pop_on_track: true, pop_on_volume: true,
+               compact: false, timer_sound: true, events: Events::default() }
     }
 }
 
@@ -113,7 +140,7 @@ impl Default for Lyrics {
     fn default() -> Self { Self { enabled: true, on_wallpaper: true } }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Text {
     pub title_size: f32,

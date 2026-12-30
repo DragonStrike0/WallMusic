@@ -1,4 +1,4 @@
-# Builds dist\WallMusic.exe (single ~0.7 MB file, no console, no runtime to install).
+# Builds dist\WallMusic.exe (single ~1.2 MB file, no console, no runtime to install).
 # Needs Rust (rustup, x86_64-pc-windows-gnu or msvc toolchain).
 # Usage: powershell -ExecutionPolicy Bypass -File build.ps1
 $ErrorActionPreference = "Stop"

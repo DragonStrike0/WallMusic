@@ -5,9 +5,9 @@ WallMusic est un fond d'écran animé pour Windows 10/11 qui réagit à la musiq
 - les couleurs viennent de la pochette, ou d'un thème ;
 - les effets suivent la basse, les médiums et le tempo ;
 - les paroles s'affichent synchronisées ;
-- une « bulle musicale » accrochée au bord de l'écran permet de piloter la lecture.
+- une encoche accrochée au bord de l'écran pilote la lecture, compte un minuteur et montre ce qui se passe sur le PC (chargeur, casque, téléchargements…).
 
-Le programme est écrit en Rust, avec Direct3D 11 pour les effets et Direct2D pour le texte et la bulle. Il tient en un seul `.exe` d'environ 0,7 Mo, sans rien à installer. Mesures à 60 images/s sur un écran 2880×1800 : environ 32 Mo de RAM et 6 à 15 % d'un cœur CPU.
+Le programme est écrit en Rust, avec Direct3D 11 pour les effets et Direct2D pour le texte et l'encoche. Il tient en un seul `.exe` d'environ 1,2 Mo, sans rien à installer. Mesures à 60 images/s sur un écran 2880×1800 : environ 32 Mo de RAM et 6 à 15 % d'un cœur CPU.
 
 ## Télécharger
 
@@ -26,9 +26,10 @@ dist\WallMusic.exe
 
 Tout se règle depuis l'icône de la zone de notification :
 
-- effet, intensité, vitesse, images par seconde (jusqu'à 60) ;
+- effet, intensité, vitesse, images par seconde (jusqu'au maximum de l'écran) ;
 - couleurs (pochette, thèmes, couleur fixe) ;
-- bulle musicale (position, éléments affichés, ouvertures automatiques) ;
+- minuteur ;
+- encoche (position, éléments affichés, ouvertures automatiques) et événements qu'elle montre ;
 - paroles ;
 - économie sur batterie, pause pour l'application au premier plan ;
 - mises à jour, démarrage avec Windows.
@@ -37,7 +38,7 @@ Les modifications faites à la main dans `config.json` s'appliquent dans les 2 s
 
 ## Réglages
 
-Clic sur l'icône WallMusic (zone de notification) puis **Réglages…** : effet et ses réglages, intensité, vitesse, fluidité, couleurs, bulle musicale, paroles et options système. Chaque changement s'applique tout de suite sur le fond d'écran, qui sert d'aperçu, et il est enregistré dans `config.json`.
+Clic sur l'icône WallMusic (zone de notification) puis **Réglages…** : effet et ses réglages, intensité, vitesse, fluidité, couleurs, encoche et ses événements, paroles et options système. Chaque changement s'applique tout de suite sur le fond d'écran, qui sert d'aperçu, et il est enregistré dans `config.json`.
 
 - **Fluidité** : de 24 images/s jusqu'au maximum de l'écran (90, 120, 144, 165 Hz…), détecté automatiquement. Quand la musique est en pause, le fond ralentit à 20 images/s.
 - **Mode OLED** : le fond de la palette devient noir pur, les zones presque noires sont éteintes (pixels coupés) et toute l'image se décale lentement de quelques pixels pour éviter le marquage.
@@ -84,30 +85,60 @@ Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoo
 | `theme.preset` | `neon`, `sunset`, `ocean`, `pastel`, `forest`, `mono` |
 | `theme.color` | Couleur du mode `fixed`, ex. `#4f78c8` |
 | `theme.saturation` / `theme.brightness` | De 0 à 2 (1 = inchangé), appliqués à toutes les couleurs |
-| `card.visible` | Affiche la bulle musicale |
+| `card.visible` | Affiche l'encoche |
 | `island.position` | `top`, `top-left`, `top-right` ou `bottom` |
 | `island.screen` | `primary`, ou `mouse` pour suivre l'écran où se trouve la souris |
 | `island.scale` / `island.opacity` | Taille (0.6 à 1.6) ; opacité (0.3 à 1) |
 | `island.open_delay_ms` | Temps de survol avant l'ouverture (150 par défaut) |
-| `island.show_lyrics` / `show_times` / `show_volume` | Éléments affichés dans la bulle ouverte |
+| `island.show_lyrics` / `show_times` / `show_volume` | Éléments affichés dans l'encoche ouverte |
 | `island.pop_on_track` / `pop_on_volume` | Ouvertures automatiques : nouveau morceau, changement de volume |
+| `island.compact` | Garde une pastille (pochette, égaliseur) pendant la musique, à la place du trait (`false` par défaut) |
+| `island.timer_sound` | Sonnerie à la fin du minuteur |
+| `island.events.*` | Événements montrés : `battery`, `audio`, `privacy`, `network`, `drives`, `downloads` (activés), `caps_lock`, `notifications` (désactivés) |
 | `power.battery_saver` / `power.battery_fps` | Sur batterie : images par seconde limitées (30 par défaut, 15 avec l'économiseur Windows) |
-| `power.pause_when` | Liste d'exe (ex. `["obs64.exe", "Resolve.exe"]`) qui mettent le fond en pause et cachent la bulle |
+| `power.pause_when` | Liste d'exe (ex. `["obs64.exe", "Resolve.exe"]`) qui mettent le fond en pause et cachent l'encoche |
 | `power.pause_mode` | `foreground` (l'app est au premier plan) ou `running` (l'app est simplement lancée) |
 | `updates.enabled` / `updates.repo` | Mises à jour automatiques ; dépôt GitHub `propriétaire/nom` à suivre (vide = dépôt officiel) |
 | `text.*` | Polices et tailles. Les polices du dossier `Fonts` (ex. `Bonheur Royale`) sont disponibles |
 
-## Bulle musicale
+## Encoche
 
-Au repos, c'est un fin trait aux couleurs de la pochette, accroché au bord de l'écran (en haut au centre par défaut), qui ondule sur la basse.
+Au repos, c'est un fin trait aux couleurs de la pochette, accroché au bord de l'écran (en haut au centre par défaut), qui ondule sur la basse. Il s'ouvre, change de forme et se replie d'un seul mouvement souple, à la manière de la Dynamic Island de l'iPhone.
 
-- **Ouverture** : laissez la souris un instant dessus, ou poussez-la contre le bord de l'écran juste à côté. Le trait gonfle légèrement sous la souris, puis devient le lecteur d'un seul mouvement souple : la pochette grandit avec la bulle et les textes se mettent au net. À la fermeture, tout se replie dans le trait.
-- **Contenu** : pochette, titre, artiste, ligne de paroles, boutons, volume, barre de progression avec les temps.
-- **Nouveau morceau** : elle montre le titre pendant 3 s.
-- **Volume changé** (clavier, Windows ou ailleurs) : elle montre le niveau pendant 1,5 s.
-- **Récemment joués** : le bouton horloge de la bulle ouverte affiche les derniers morceaux. Un clic en lance la recherche dans le lecteur d'origine (Spotify, Deezer) ou sur YouTube, car Windows ne permet pas de rejouer directement un morceau passé dans une autre application. L'historique est gardé dans `history.json`.
-- **Gestes** : clic sur le trait = lecture/pause, molette = volume, clic molette = morceau suivant.
-- Elle se cache quand un jeu ou une vidéo est en plein écran. Hors de sa forme, les clics passent aux fenêtres en dessous.
+- **Ouverture** : laissez la souris un instant dessus, ou poussez-la contre le bord de l'écran juste à côté.
+- **Lecteur** : pochette, titre, artiste, ligne de paroles, boutons, volume, barre de progression avec les temps.
+- **Sans musique** : elle s'ouvre sur l'heure, la date, la batterie (PC et casque Bluetooth) et le minuteur.
+- **Récemment joués** : le bouton horloge affiche les derniers morceaux. Un clic en lance la recherche dans le lecteur d'origine (Spotify, Deezer) ou sur YouTube, car Windows ne permet pas de rejouer directement un morceau passé dans une autre application. L'historique est gardé dans `history.json`.
+- **Gestes** : clic sur le trait = lecture/pause, molette = volume, clic molette = morceau suivant, clic droit = menu.
+
+### Minuteur
+
+Il se lance depuis l'encoche (bouton chronomètre) ou le menu de l'icône. Le temps restant reste visible dans une pastille : un clic met en pause, le survol ouvre les commandes. Si de la musique joue en même temps, la pochette se détache dans une petite bulle à côté.
+
+Il continue pendant la veille et après un redémarrage de WallMusic (`timer.json`). À la fin, l'encoche s'ouvre et sonne 25 s au plus, même par-dessus une application en plein écran (sauf pendant une présentation).
+
+### Événements
+
+| Événement | Ce que montre l'encoche |
+|---|---|
+| Batterie | Chargeur branché ou débranché, batterie pleine, batterie faible (20, 10 et 5 %) |
+| Sortie audio | Nom du casque ou des enceintes, et batterie des appareils Bluetooth |
+| Micro et caméra | L'application qui commence à les utiliser, puis un point orange (micro) ou vert (caméra) tant que ça dure |
+| Connexion | Perte d'Internet de plus de 4 s, et retour |
+| Clés USB et disques | Nom du disque ; un clic l'ouvre |
+| Téléchargements | Fichier terminé dans le dossier Téléchargements ; un clic le montre dans l'Explorateur |
+| Verrouillage majuscules | Activé ou désactivé (option) |
+| Notifications de Windows | Titre et texte (option). Rien ne s'affiche en mode « Ne pas déranger » |
+
+Chaque événement se coupe séparément. Tout est lu sur le PC, rien n'est envoyé ni enregistré.
+
+### Discrétion
+
+- Les alertes passent chacune à leur tour. Celles du même sujet se remplacent, et celles qui ont trop attendu sont oubliées. La souris posée dessus les garde à l'écran.
+- Une alerte qui s'ouvre sous la souris devient translucide et laisse passer les clics jusqu'à ce que la souris s'éloigne.
+- L'encoche ne s'ouvre pas quand vous déplacez une fenêtre ou un fichier vers le bord.
+- Elle se cache quand un jeu ou une vidéo est en plein écran. Seules la fin du minuteur et une batterie à 10 % ou moins passent.
+- Si les animations de Windows sont désactivées, elle bouge sans rebond.
 
 ## Mises à jour
 
@@ -135,7 +166,10 @@ src/
   image.rs       décodage de la pochette (WIC), flou, palette
   render.rs      rendu Direct3D 11 + paroles Direct2D
   shaders/       effets en HLSL
-  island.rs      bulle musicale (goutte) au bord de l'écran
+  island.rs      encoche au bord de l'écran : vues, mouvements, souris
+  activity.rs    file des alertes, minuteur, règles de la batterie
+  system.rs      surveillance de Windows (batterie, son, micro, réseau, disques, téléchargements)
+  draw.rs        icônes, anneaux, batterie, chiffres de l'encoche
   history.rs     morceaux récemment joués
   power.rs       batterie, applications qui mettent en pause
   update.rs      mises à jour depuis GitHub
@@ -149,4 +183,5 @@ Options de test :
 - `--multi` lance le programme même si une autre instance tourne ;
 - `--quit-after N` le ferme au bout de N secondes ;
 - `--demo-lyrics` affiche le fond au premier plan avec de fausses paroles, pour juger le rendu ;
-- `--demo-island` fait passer la bulle par tous ses états (nouveau morceau, volume, ouverte, récemment joués).
+- `--demo-island [N]` fait passer l'encoche par tous ses états, à partir de la seconde N ;
+- `--test-mouse` remplace la position de la souris par celle reçue en messages, pour tester le survol.

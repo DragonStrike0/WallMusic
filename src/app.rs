@@ -1,5 +1,6 @@
 //! Main loop, tray icon and menu, screens, watchdog.
 use crate::audio::{self, AudioState};
+use crate::activity::{duration_label, Alert, Kind, Sym, Target, Trail, WHITE};
 use crate::island::{Action, Island};
 use crate::config::{self, Config};
 use crate::desktop::{self, Placement};
@@ -15,8 +16,10 @@ use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_LOOP, SND_NODEFAULT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -24,6 +27,10 @@ const SPEEDS: [(&str, f32); 3] = [("Lente", 0.5), ("Normale", 1.0), ("Rapide", 1
 const ISLAND_POS: [(&str, &str); 4] = [("top", "En haut au centre"), ("top-left", "En haut à gauche"), ("top-right", "En haut à droite"), ("bottom", "En bas au centre")];
 const INTENSITIES: [(&str, f32); 3] = [("Douce", 0.6), ("Normale", 1.0), ("Forte", 1.6)];
 const WM_TRAY: u32 = WM_APP + 1;
+/// Timers offered in the menu (minutes)
+const TIMERS: [u32; 8] = [1, 3, 5, 10, 15, 25, 45, 60];
+/// The timer rings for this long at most
+const RING: Duration = Duration::from_secs(25);
 
 // Events from the hidden window, handled by the main loop (never re-entrantly).
 const EV_MENU: u32 = 1;
@@ -46,8 +53,19 @@ struct Screen {
 
 enum Change { Effect, Track(Option<Arc<Vec<u8>>>) }
 
+/// Drives in a WM_DEVICECHANGE message (dbt.h: a volume that is not a network one).
+unsafe fn volumes(lp: LPARAM) -> u32 {
+    let p = lp.0 as *const u32; // size, type, reserved, unit mask, flags
+    if p.is_null() || *p < 18 || *p.add(1) != 2 || *(p.add(4) as *const u16) & 2 != 0 { 0 } else { *p.add(3) }
+}
+
 struct App {
     cfg: Config,
+    events_rx: std::sync::mpsc::Receiver<Alert>,
+    status: crate::system::Shared,
+    caps: bool,
+    /// The alarm is playing until then
+    ringing: Option<Instant>,
     gpu: Gpu,
     screens: Vec<Screen>,
     island: Island,
@@ -105,6 +123,14 @@ unsafe extern "system" fn tray_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => { add(EV_DISPLAY); LRESULT(0) }
+        WM_DEVICECHANGE => {
+            match wp.0 {
+                0x8000 => { crate::system::DRIVES_IN.fetch_or(volumes(lp), Ordering::Relaxed); }
+                0x8004 => { crate::system::DRIVES_OUT.fetch_or(volumes(lp), Ordering::Relaxed); }
+                _ => {}
+            }
+            LRESULT(1)
+        }
         // While the tray menu is open its modal loop runs instead of ours: keep animating from a timer.
         WM_TIMER => { tick(); LRESULT(0) }
         WM_QUERYENDSESSION => LRESULT(1),
@@ -214,6 +240,26 @@ fn open(path: &std::path::Path, with: Option<&str>) {
     }
 }
 
+/// What a click on an alert opens.
+fn open_target(t: &Target) {
+    match t {
+        Target::Folder(p) => open(p, None),
+        Target::Uri(u) => open(std::path::Path::new(u), None),
+        // selected in its folder; a path cannot contain quotes
+        Target::Reveal(p) => unsafe {
+            let args = HSTRING::from(format!("/select,\"{}\"", p.display()));
+            ShellExecuteW(None, w!("open"), w!("explorer.exe"), &args, PCWSTR::null(), SW_SHOWNORMAL);
+        },
+    }
+}
+
+/// The events of the island and their switches, in the order of the menu.
+fn event_list(e: &mut config::Events) -> [(&'static str, &mut bool); 8] {
+    [("Batterie et chargeur", &mut e.battery), ("Casque et sortie audio", &mut e.audio), ("Micro et caméra utilisés", &mut e.privacy),
+     ("Connexion Internet", &mut e.network), ("Clés USB et disques", &mut e.drives), ("Téléchargements terminés", &mut e.downloads),
+     ("Verrouillage majuscules", &mut e.caps_lock), ("Notifications de Windows", &mut e.notifications)]
+}
+
 impl App {
     fn effect(&self) -> String {
         let k = self.cfg.effect_key();
@@ -267,7 +313,54 @@ impl App {
                 m.at = Some(Instant::now());
                 let _ = self.cmd.send(Cmd::Seek(pos));
             }
+            Action::Menu => self.menu_pending = true,
+            Action::Open(t) => open_target(&t),
+            Action::Silence => self.ring(false),
+            Action::TimerDone => {
+                crate::info!("Minuteur terminé");
+                let late = self.island.timer().and_then(|t| t.done).map_or(0.0, |d| crate::activity::unix() - d);
+                // it ended while the PC slept: no alarm long after the fact
+                self.ring(self.cfg.island.timer_sound && late < 60.0);
+                if !self.island.enabled {
+                    let d = self.island.timer().map_or(String::new(), |t| duration_label(t.total));
+                    tray_balloon(self.tray, "Minuteur terminé", &format!("Minuteur de {d}"));
+                }
+            }
         }
+    }
+
+    /// Alarm of the timer (a sound of Windows), or silence.
+    fn ring(&mut self, on: bool) {
+        if !on && self.ringing.is_none() { return; }
+        self.ringing = on.then(|| Instant::now() + RING);
+        unsafe {
+            if on {
+                let win = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+                let _ = PlaySoundW(&HSTRING::from(format!("{win}\\Media\\Alarm01.wav")), None, SND_FILENAME | SND_ASYNC | SND_LOOP | SND_NODEFAULT);
+            } else { let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC); }
+        }
+    }
+
+    /// What Windows is doing (system.rs), filtered by the settings, to the island.
+    fn system_events(&mut self) {
+        let e = self.cfg.island.events.clone();
+        crate::system::NOTIFICATIONS.store(e.notifications && self.cfg.card.visible, Ordering::Relaxed);
+        while let Ok(a) = self.events_rx.try_recv() {
+            let on = match a.kind {
+                Kind::Battery => e.battery, Kind::Audio => e.audio, Kind::Privacy => e.privacy, Kind::Network => e.network,
+                Kind::Drives => e.drives, Kind::Downloads => e.downloads, Kind::Caps => e.caps_lock, Kind::Notifications => e.notifications,
+            };
+            if on && self.island.demo.is_none() { self.island.notify(a); }
+        }
+        let caps = unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0;
+        if caps != self.caps {
+            self.caps = caps;
+            if e.caps_lock {
+                let state = Trail::Text(if caps { "Activé" } else { "Désactivé" }.into());
+                self.island.notify(Alert::new(Kind::Caps, "caps", Sym::Caps, if caps { WHITE } else { crate::activity::GREY }, "Verr. Maj").trail(state).secs(1.4));
+            }
+        }
+        if self.ringing.map_or(false, |t| Instant::now() >= t) { self.ring(false); }
     }
 
     fn set_effect(&mut self, key: &str) {
@@ -288,7 +381,7 @@ impl App {
     /// Recomputes the target colours from the cover and the theme settings (they fade in).
     fn apply_theme(&mut self) {
         self.pal_target = crate::image::themed(self.cover_pal.as_ref(), &self.cfg.theme);
-        self.island.set_palette(self.pal_target.main, self.pal_target.accent);
+        self.island.set_palette(self.pal_target.accent);
     }
 
     fn apply_change(&mut self) {
@@ -344,18 +437,31 @@ impl App {
             for (i, p) in crate::image::PRESETS.iter().enumerate() { add(s, 501 + i, p.1, th.mode == "preset" && th.preset == p.0); }
             if crate::image::parse_hex(&th.color).is_some() { add(s, 520, &format!("Couleur fixe ({})", th.color), th.mode == "fixed"); }
             sep();
-            let s = sub("Bulle musicale");
-            add(s, 400, "Afficher la bulle", self.cfg.card.visible);
+            let s = sub("Minuteur");
+            if let Some(t) = self.island.timer() {
+                let left = if t.done.is_some() { "terminé".to_string() } else { t.text(crate::activity::unix()) };
+                if t.done.is_none() { add(s, 630, &format!("{} ({left})", if t.is_paused() { "Reprendre" } else { "Mettre en pause" }), false); }
+                add(s, 631, if t.done.is_some() { "Fermer" } else { "Annuler" }, false);
+                let _ = AppendMenuW(s, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            for (i, m) in TIMERS.iter().enumerate() { add(s, 640 + i, &duration_label(*m as f64 * 60.0), false); }
+            let _ = AppendMenuW(s, MF_SEPARATOR, 0, PCWSTR::null());
+            add(s, 632, "Son à la fin", self.cfg.island.timer_sound);
+            let s = sub("Encoche");
+            add(s, 400, "Afficher l'encoche", self.cfg.card.visible);
             let _ = AppendMenuW(s, MF_SEPARATOR, 0, PCWSTR::null());
             for (i, (k, label)) in ISLAND_POS.iter().enumerate() { add(s, 600 + i, label, self.cfg.island.position == *k); }
             let _ = AppendMenuW(s, MF_SEPARATOR, 0, PCWSTR::null());
             let o = &self.cfg.island;
-            add(s, 610, "Paroles dans la bulle", o.show_lyrics);
+            add(s, 616, "Garder la pastille pendant la musique", o.compact);
+            add(s, 610, "Paroles dans l'encoche", o.show_lyrics);
             add(s, 611, "Temps écoulé / restant", o.show_times);
             add(s, 612, "Réglage du volume", o.show_volume);
             add(s, 613, "Montrer chaque nouveau morceau", o.pop_on_track);
             add(s, 614, "Montrer les changements de volume", o.pop_on_volume);
             add(s, 615, "Suivre l'écran de la souris", o.screen == "mouse");
+            let s = sub("Événements de l'encoche");
+            for (i, (label, on)) in event_list(&mut o.events.clone()).into_iter().enumerate() { add(s, 620 + i, label, *on); }
             sep();
             add(m, 410, "Paroles", self.cfg.lyrics.enabled);
             add(m, 411, "Paroles sur le fond d'écran", self.cfg.lyrics.on_wallpaper);
@@ -413,9 +519,18 @@ impl App {
             600..=609 if id - 600 < ISLAND_POS.len() => {
                 self.cfg.island.position = ISLAND_POS[id - 600].0.into();
                 self.save_cfg();
-                self.rebuild_island();
+                self.island_opts();
             }
-            610..=615 => {
+            620..=627 => {
+                for (i, (_, on)) in event_list(&mut self.cfg.island.events).into_iter().enumerate() { if i == id - 620 { *on = !*on; } }
+                self.save_cfg();
+                self.island_opts();
+            }
+            630 => self.island.toggle_timer(),
+            631 => self.island.cancel_timer(),
+            632 => { self.cfg.island.timer_sound = !self.cfg.island.timer_sound; self.save_cfg(); }
+            640..=649 if id - 640 < TIMERS.len() => self.island.start_timer(TIMERS[id - 640] as f64 * 60.0),
+            610..=616 => {
                 let o = &mut self.cfg.island;
                 match id {
                     610 => o.show_lyrics = !o.show_lyrics,
@@ -423,10 +538,11 @@ impl App {
                     612 => o.show_volume = !o.show_volume,
                     613 => o.pop_on_track = !o.pop_on_track,
                     614 => o.pop_on_volume = !o.pop_on_volume,
+                    616 => o.compact = !o.compact,
                     _ => o.screen = if o.screen == "mouse" { "primary".into() } else { "mouse".into() },
                 }
                 self.save_cfg();
-                self.rebuild_island();
+                self.island_opts();
             }
             500 => { self.cfg.theme.mode = "cover".into(); self.save_cfg(); self.apply_theme(); }
             501..=519 if id - 501 < crate::image::PRESETS.len() => {
@@ -477,11 +593,8 @@ impl App {
 
     /// Applies what differs from the previous config.
     fn cfg_changed(&mut self, old: &Config) {
-        self.island.apply_text(&self.cfg);
         self.apply_theme();
-        if self.cfg.island != old.island {
-            self.rebuild_island();
-        }
+        if self.cfg.island != old.island || self.cfg.text != old.text { self.island_opts(); }
         if self.cfg.general.wallpaper_mode != old.general.wallpaper_mode || self.cfg.general.render_scale != old.general.render_scale {
             crate::info!("Recréation du fond animé (mode ou résolution changés)");
             self.destroy_screens();
@@ -493,18 +606,21 @@ impl App {
         self.gpu.request_effect(&eff);
     }
 
-    /// The island's size, position or screen changed: rebuild it with the current track.
+    /// Applies the island's settings; what it is showing goes on.
+    fn island_opts(&mut self) { if !self.island.set_opts(&self.cfg) { self.rebuild_island(); } }
+
+    /// The island's size or the screen's DPI changed: rebuild it with the current track.
     fn rebuild_island(&mut self) {
         match Island::new(&self.cfg) {
             Ok(mut isl) => {
                 let snap = self.media.lock().unwrap().clone();
-                isl.title = snap.title.clone();
-                isl.artist = snap.artist.clone();
+                if snap.has_session { (isl.title, isl.artist) = (snap.title.clone(), snap.artist.clone()); }
                 isl.set_cover(snap.cover.as_deref().map(|v| v.as_slice()));
-                isl.set_palette(self.pal_target.main, self.pal_target.accent);
+                isl.set_palette(self.pal_target.accent);
+                isl.adopt(&mut self.island);
                 self.island = isl;
             }
-            Err(e) => crate::warn!("Bulle : {e}"),
+            Err(e) => crate::warn!("Encoche : {e}"),
         }
     }
 
@@ -567,7 +683,7 @@ impl App {
     }
 
     fn watchdog(&mut self) {
-        self.island.watchdog();
+        if self.island.watchdog() { self.rebuild_island(); }
         self.check_power();
         self.check_updates();
         // config.json edited by hand: apply it without restarting
@@ -642,9 +758,11 @@ impl App {
         if snap.playing { self.last_playing = now; }
         if snap.track_id != self.track_seen {
             self.track_seen = snap.track_id;
-            self.island.title = snap.title.clone();
-            self.island.artist = snap.artist.clone();
-            self.island.peek_track();
+            if self.island.demo.is_none() {
+                // no player: no track to show
+                (self.island.title, self.island.artist) = if snap.has_session { (snap.title.clone(), snap.artist.clone()) } else { Default::default() };
+                self.island.peek_track();
+            }
             if snap.has_session && !snap.title.is_empty() && snap.title != "En attente" {
                 crate::history::add(&mut self.island.history, crate::history::Entry {
                     title: snap.title.clone(), artist: snap.artist.clone(), app: snap.app.clone(), at: crate::history::now() });
@@ -694,9 +812,15 @@ impl App {
 
         // island (fast while it animates, slow at rest)
         if now >= self.next_card {
+            self.system_events();
             let isl = &mut self.island;
             isl.enabled = self.cfg.card.visible && !self.paused;
-            isl.playing = snap.playing;
+            if isl.demo.is_none() {
+                isl.playing = snap.playing;
+                isl.session = snap.has_session;
+                let st = self.status.lock().unwrap();
+                if isl.status != *st { isl.status = st.clone(); }
+            }
             isl.dur = snap.dur;
             isl.pos = snap.position();
             isl.lyric = cur.as_ref().map(|c| if c.0.is_empty() { "♪".to_string() } else { c.0.clone() }).unwrap_or_default();
@@ -753,6 +877,7 @@ impl App {
     fn shutdown(&mut self) {
         crate::info!("Arrêt... ({:.1} images/s en moyenne)", self.frames as f32 / self.started.elapsed().as_secs_f32());
         self.stop.store(true, Ordering::Relaxed);
+        self.ring(false);
         let embedded = self.embedded();
         self.destroy_screens();
         unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(self.tray)); }
@@ -813,12 +938,14 @@ pub fn run() {
         let audio_rx = audio::start(stop.clone());
         let (tx, rx) = media::sender_pair();
         let media = media::start(stop.clone(), rx);
+        let (events_rx, status) = crate::system::start(stop.clone());
         let mut island = Island::new(&cfg).expect("island");
-        if args.iter().any(|a| a == "--demo-island") { island.demo = Some(Instant::now()); }
+        if args.iter().any(|a| a == "--test-mouse") { crate::island::TEST_MOUSE.store(900 << 16, Ordering::Relaxed); }
+        if let Some(i) = args.iter().position(|a| a == "--demo-island") { island.start_demo(args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0.0)); }
 
         let now = Instant::now();
         let mut app = App {
-            cfg, gpu, screens: Vec::new(), island, menu_pending: false, fake_lyrics: args.iter().any(|a| a == "--demo-lyrics"),
+            cfg, events_rx, status, caps: GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0, ringing: None, gpu, screens: Vec::new(), island, menu_pending: false, fake_lyrics: args.iter().any(|a| a == "--demo-lyrics"),
             frame_size: args.iter().position(|a| a == "--size").and_then(|i| args.get(i + 1))
                 .and_then(|v| v.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))), upd: Default::default(), next_update_check: now + Duration::from_secs(30), upd_notified: false, power: crate::power::source(), max_hz: crate::power::max_refresh(), paused: false, last_app: None, cfg_mtime: Config::mtime(), audio_rx, astate: AudioState::default(), media, cmd: tx,
             lyr_slot: Arc::new(Mutex::new(None)), art_slot: Arc::new(Mutex::new(None)), art: None, lyr: (0, Vec::new()), lyr_due: None,

@@ -208,7 +208,9 @@ pub fn foreground_fullscreen(m: &RECT, own: HWND) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() || fg == own { return false; }
-        if matches!(class_name(fg).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") { return false; }
+        // The desktop, and what Windows lays over the whole screen for a moment: Alt+Tab, the task view, Start.
+        if matches!(class_name(fg).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow"
+                    | "MultitaskingViewFrame" | "TaskSwitcherWnd" | "ForegroundStaging" | "Windows.UI.Core.CoreWindow") { return false; }
         // A maximised window also covers the screen when the taskbar auto-hides: that is not full screen.
         if IsZoomed(fg).as_bool() { return false; }
         let mut r = RECT::default();
