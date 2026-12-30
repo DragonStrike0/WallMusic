@@ -46,6 +46,7 @@ Clic sur l'icône WallMusic (zone de notification) puis **Réglages…** : effet
 
 | Effet | Rendu |
 |---|---|
+| Mon île | Une île en 3D qui pousse avec vos écoutes (voir [Mon île](#mon-île)) |
 | Rubans | Vagues lumineuses qui ondulent doucement avec la basse |
 | Lave | Bulles en mode écran ; la vitesse suit les médiums |
 | Pochette floutée | La pochette en fond, qui respire sur la basse |
@@ -59,6 +60,7 @@ Chaque effet a ses réglages dans `config.json` (section `effects`), tous facult
 
 | Effet | Réglages (valeur par défaut) |
 |---|---|
+| `world` | `distance` (1, recul de la caméra) |
 | `ribbon` | `count` (15), `amplitude` (1), `width` (1) |
 | `lava` | `size` (1), `glow` (1) |
 | `cover` | `zoom` (1), `vignette` (1) |
@@ -78,6 +80,7 @@ Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoo
 | `general.hd_covers` | Cherche la pochette en 1000 px sur Deezer puis iTunes (`true` par défaut) |
 | `general.wallpaper_mode` | `desktop` (derrière les icônes) ou `window` (fenêtre en arrière-plan) |
 | `general.intensity` / `general.fps` / `general.speed` | Force des réactions ; images par seconde (`0` = maximum de l'écran) ; vitesse de tous les effets |
+| `general.memory` | Mémoire musicale dans `memory.jsonl` (`true` par défaut) |
 | `general.oled` | Mode OLED : noirs purs et léger décalage anti-marquage |
 | `general.render_scale` | `auto`, ou de 0.25 à 1.0 : résolution interne des effets. Plus bas = moins de GPU |
 | `theme.mode` | `cover` (couleurs de la pochette), `preset` ou `fixed` |
@@ -96,6 +99,18 @@ Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoo
 | `power.pause_mode` | `foreground` (l'app est au premier plan) ou `running` (l'app est simplement lancée) |
 | `updates.enabled` / `updates.repo` | Mises à jour automatiques ; dépôt GitHub `propriétaire/nom` à suivre (vide = dépôt officiel) |
 | `text.*` | Polices et tailles. Les polices du dossier `Fonts` (ex. `Bonheur Royale`) sont disponibles |
+
+## Mon île
+
+Chaque artiste écouté fait pousser une plante, à une place qui ne change plus ; l'île s'agrandit avec leur nombre (les 400 plus écoutés au maximum).
+
+- **Taille** : elle suit le temps d'écoute. **Fleurs** : une par écoute, jusqu'à 12. **Couleur** : celle de la pochette.
+- **Espèce** : conifère pour un son calme, cristaux pour les basses, arbre en fleurs pour les aigus, arbre rond pour un son équilibré. Elle est choisie en comparant vos artistes entre eux, donc elle peut changer au début.
+- **Oubli** : au-delà de trois semaines sans écoute, le feuillage se fane peu à peu. Il reprend ses couleurs dès que vous réécoutez l'artiste.
+- **En direct** : la plante de l'artiste en cours s'illumine, les cristaux et les vagues suivent la basse, et la musique allume des aurores la nuit.
+- **Heure** : jour, crépuscule et nuit suivent l'horloge du PC et la saison.
+
+L'île se nourrit de la **mémoire musicale** : une ligne par écoute de 20 s ou plus (titre, artiste, lecteur, date, durée, son moyen, couleur) dans `memory.jsonl`, à côté de l'exe. Ce fichier ne quitte jamais votre PC. Pour l'arrêter : menu de l'icône > « Mémoire musicale ». Pour tout effacer : quittez WallMusic et supprimez le fichier. Toute lecture signalée à Windows compte, y compris les vidéos d'un navigateur.
 
 ## Bulle musicale
 
@@ -137,6 +152,8 @@ src/
   shaders/       effets en HLSL
   island.rs      bulle musicale (goutte) au bord de l'écran
   history.rs     morceaux récemment joués
+  memory.rs      mémoire musicale (memory.jsonl)
+  world.rs       effet « Mon île » : terrain, plantes, caméra, soleil
   power.rs       batterie, applications qui mettent en pause
   update.rs      mises à jour depuis GitHub
   desktop.rs     intégration derrière les icônes (y compris Windows 11 24H2+)

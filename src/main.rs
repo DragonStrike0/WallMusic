@@ -14,10 +14,12 @@ mod log;
 mod lyrics;
 mod lyrics_view;
 mod media;
+mod memory;
 mod power;
 mod render;
 mod settings;
 mod update;
+mod world;
 
 fn main() {
     app::run();
