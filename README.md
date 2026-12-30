@@ -119,13 +119,12 @@ L'encoche et le fond ne font qu'un : l'image s'écarte autour d'elle comme de l'
 
 | Dans l'encoche | Sur le fond |
 |---|---|
-| Elle s'ouvre, change de forme, une bulle se détache | Une onde part d'elle et traverse l'image |
 | Nouveau morceau | Les nouvelles couleurs se répandent depuis l'encoche, comme de l'encre |
 | Chargeur branché | Une lueur verte monte jusqu'au niveau de la batterie |
 | Batterie faible | Deux respirations rouges sur les bords |
 | Fin du minuteur | Les bords pulsent en orange tant qu'il sonne |
 | Plus d'Internet | Les couleurs s'éteignent (20 s au plus) et reviennent en vague avec la connexion |
-| Autres événements | Une onde de leur couleur |
+| Casque, clé USB, téléchargement, micro... | Une onde de leur couleur part de l'encoche et traverse l'image |
 
 Tout se fait dans le shader de l'effet affiché, sans passe supplémentaire : rien n'est calculé quand rien ne bouge. Si les animations de Windows sont désactivées, seules les lueurs restent. Réglage : « Effet sur le fond », ou `island.link`.
 

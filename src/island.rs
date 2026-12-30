@@ -12,7 +12,7 @@ use crate::activity::*;
 use crate::config::Config;
 use crate::draw::*;
 use crate::image::Rgb;
-use crate::link::{Body, Moment};
+use crate::link::Body;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -237,8 +237,8 @@ pub struct Island {
     shown: bool,
     last: Instant,
     pending_actions: Vec<Action>,
-    /// For the wallpaper
-    moments: Vec<Moment>,
+    /// Alerts just shown, for the wallpaper
+    announced: Vec<Alert>,
     alert: Option<AlertView>,
     alert_old: Option<AlertView>,
     alert_t: f32,
@@ -373,7 +373,7 @@ impl Island {
                 gw: Spring::new(r.w), gh: Spring::new(r.h), gr: Spring::new(r.r), gs: Spring::new(r.s), grow: false, tgt_h: REST_H,
                 a: [0.0; VIEWS], cov_a: 0.0,
                 drop: Droplet { kind: Second::None, shown: Second::None, p: Spring::new(0.0), w: Spring::new(12.0), h: Spring::new(REST_H), gap: 5.0, a: 0.0 },
-                hover: Hit::None, press: Hit::None, shown: false, last: Instant::now(), pending_actions: Vec::new(), moments: Vec::new(),
+                hover: Hit::None, press: Hit::None, shown: false, last: Instant::now(), pending_actions: Vec::new(), announced: Vec::new(),
                 alert: None, alert_old: None, alert_t: 1.0,
                 timer: load_timer(), tv: TimerView::default(), roll_old: String::new(), roll_t: 1.0, pill_timer: false, pick: 10,
                 enabled: cfg.card.visible, session: false, status: Default::default(),
@@ -473,8 +473,8 @@ impl Island {
         }
     }
 
-    /// What happened since the last call, for the wallpaper.
-    pub fn take_moments(&mut self) -> Vec<Moment> { std::mem::take(&mut self.moments) }
+    /// Alerts shown since the last call, for the wallpaper.
+    pub fn take_announced(&mut self) -> Vec<Alert> { std::mem::take(&mut self.announced) }
 
     /// The shape on screen.
     pub fn body(&self) -> Body {
@@ -957,7 +957,7 @@ impl Island {
                 let same = self.view == View::Alert && self.alert.as_ref().map_or(false, |v| v.a.key == a.key && v.a.sym == a.sym && v.a.title == a.title);
                 let shape = self.alert_shape(a);
                 let new = AlertView { a: a.clone(), shape, at: if same { self.alert.as_ref().unwrap().at } else { now } };
-                if !same { self.moments.push(Moment::Alert(a.clone())); }
+                if !same { self.announced.push(a.clone()); }
                 let old = self.alert.replace(new);
                 if self.view == View::Alert && !same { self.alert_old = old; self.alert_t = 0.0; } else { self.alert_t = 1.0; self.alert_old = None; }
             }
@@ -981,14 +981,9 @@ impl Island {
                     self.ghost = true;
                 }
             }
-            // The wallpaper feels it (an alert has its own wave; the volume moves too often).
-            if ![View::Alert, View::Volume].contains(&view) && self.view != View::Volume {
-                self.moments.push(Moment::Shape(self.shape(view).h - self.shape(self.view).h));
-            }
             self.view = view;
         }
         // the second activity
-        let before = self.drop.kind;
         let timer = self.timer.is_some();
         self.drop.kind = match view {
             View::Compact | View::Timer | View::Done if timer && (self.playing || (view == View::Timer && self.session)) => Second::Cover,
@@ -997,10 +992,6 @@ impl Island {
                           else if !self.status.mic.is_empty() { Second::Mic } else { Second::None },
             _ => Second::None,
         };
-        if before == Second::None && matches!(self.drop.kind, Second::Cover | Second::Timer) {
-            let side = if self.opts.position == "top-right" { -1.0 } else { 1.0 };
-            self.moments.push(Moment::Drop(self.anchor_cx() + side * (self.shape(view).w / 2.0 + 29.0) * self.scale));
-        }
     }
 
     fn animate(&mut self, dt: f32, held: bool) {

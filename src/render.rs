@@ -582,7 +582,7 @@ impl EffectState {
 mod tests {
     use super::*;
     use crate::activity::{Alert, Kind, Sym, Trail, BLUE, GREEN, RED};
-    use crate::link::{Body, Link, Moment};
+    use crate::link::{Body, Link};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     const W: u32 = 960;
@@ -624,13 +624,13 @@ mod tests {
         (audio.level, audio.bass, audio.mid, audio.treble, audio.bass_s, audio.mid_s, audio.energy) = (0.4, 0.4, 0.4, 0.3, 0.4, 0.45, 0.5);
         for i in 0..128 { audio.wave[i / 4][i % 4] = (i as f32 * 0.21).sin() * 0.6; }
         let (rest, open, pill) = (body(100.0, 5.0), body(400.0, 160.0), body(260.0, 37.0));
-        let al = |k, tint, trail| Moment::Alert(Alert::new(k, "x", Sym::Bell, tint, "").trail(trail));
+        let al = |k, tint, trail| Alert::new(k, "x", Sym::Bell, tint, "").trail(trail);
         let bat = |pct| Trail::Battery { pct, charging: true };
-        // name, effect, oled, moments (s, what), time of the picture, shape, ringing, transition
-        type Shot<'a> = (&'a str, &'a str, bool, Vec<(f32, Moment)>, f32, Body, Option<f32>, f32);
+        // name, effect, oled, alerts (s, which), time of the picture, shape, ringing, transition
+        type Shot<'a> = (&'a str, &'a str, bool, Vec<(f32, Alert)>, f32, Body, Option<f32>, f32);
         let mut shots: Vec<Shot> = Vec::new();
-        for (k, _) in EFFECTS { shots.push((k, k, false, vec![(0.0, Moment::Shape(155.0))], 0.45, open, None, 0.0)); }
-        for t in [0.12, 0.25, 0.5, 0.9, 1.5, 2.3] { shots.push(("open", "aurora", true, vec![(0.0, Moment::Shape(155.0))], t, open, None, 0.0)); }
+        for (k, _) in EFFECTS { shots.push((k, k, false, vec![(0.0, al(Kind::Drives, BLUE, Trail::None))], 0.45, open, None, 0.0)); }
+        shots.push(("open", "aurora", true, vec![], 0.5, open, None, 0.0));
         for t in [0.4, 1.0, 2.0] { shots.push(("charge", "aurora", true, vec![(0.0, al(Kind::Battery, GREEN, bat(62)))], t, pill, None, 0.0)); }
         for t in [0.3, 0.7] { shots.push(("usb", "ribbon", false, vec![(0.0, al(Kind::Drives, BLUE, Trail::None))], t, pill, None, 0.0)); }
         shots.push(("ring", "aurora", true, vec![], 0.8, pill, Some(1.0), 0.0));
@@ -641,14 +641,14 @@ mod tests {
         for t in [0.9, 0.7, 0.45, 0.2] { shots.push(("track", "ribbon", false, vec![], 0.5, pill, None, t)); }
         shots.push(("rest", "aurora", true, vec![], 0.5, rest, None, 0.0));
 
-        for (n, (name, fx, oled, moments, at, b, ring, trans)) in shots.into_iter().enumerate() {
+        for (n, (name, fx, oled, alerts, at, b, ring, trans)) in shots.into_iter().enumerate() {
             gpu.oled = oled;
             gpu.set_effect(fx);
             let mut link = Link::default();
             link.strength = 1.0;
-            let (mut t, mut left) = (0.0f32, moments);
+            let (mut t, mut left) = (0.0f32, alerts);
             while t < at {
-                let now: Vec<Moment> = left.iter().filter(|m| m.0 <= t).map(|m| m.1.clone()).collect();
+                let now: Vec<Alert> = left.iter().filter(|m| m.0 <= t).map(|m| m.1.clone()).collect();
                 left.retain(|m| m.0 > t);
                 link.update(1.0 / 90.0, now, &b, ring, false);
                 t += 1.0 / 90.0;

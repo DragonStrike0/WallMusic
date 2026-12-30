@@ -1,7 +1,7 @@
-//! What ties the wallpaper to the island: the picture gives way around it, waves leave it when it moves, and
-//! what it announces colours the whole screen for a moment. This is only the state and its timing; the picture
+//! What ties the wallpaper to the island: the picture gives way around it, and what it announces crosses the
+//! whole screen for a moment, as a wave or as light. Opening and closing it make no wave: it would be tiring. This is only the state and its timing; the picture
 //! is bent and lit in the shaders (bend, finish and ps_blend in effects.hlsl).
-use crate::activity::{Alert, Kind, Trail, GREEN, ORANGE, RED, WHITE};
+use crate::activity::{Alert, Kind, Trail, GREEN, ORANGE, RED};
 use crate::draw::{ease, lerp3, sm};
 use crate::image::Rgb;
 use windows::Win32::Foundation::RECT;
@@ -18,16 +18,6 @@ pub struct Body {
     pub bottom: bool,
     /// Pixels per logical unit
     pub scale: f32,
-}
-
-/// Something that just happened in the island.
-#[derive(Clone, Debug)]
-pub enum Moment {
-    /// It changes size: height gained or lost, logical px
-    Shape(f32),
-    /// A drop splits off, at this x (screen px)
-    Drop(f32),
-    Alert(Alert),
 }
 
 const WAVES: usize = 6;
@@ -90,27 +80,15 @@ impl Link {
     /// Something is animated: the wallpaper runs at full speed, even while the music is paused.
     pub fn moving(&self) -> bool { self.on() && self.moving }
 
-    fn wave(&mut self, b: &Body, x: f32, half: f32, amp: f32, col: Rgb, light: f32, delay: f32) {
+    fn wave(&mut self, b: &Body, amp: f32, col: Rgb, light: f32, delay: f32) {
         if self.waves.len() >= WAVES { self.waves.remove(0); }
-        self.waves.push(Wave { x, half: half / b.scale, age: -delay, amp, col, light });
+        self.waves.push(Wave { x: b.cx, half: b.half * 0.8 / b.scale, age: -delay, amp, col, light });
     }
 
     /// `ring`: the timer is ringing, with the brightness of its blink (0..1). `calm`: light only, no motion.
-    pub fn update(&mut self, dt: f32, moments: Vec<Moment>, b: &Body, ring: Option<f32>, calm: bool) {
+    pub fn update(&mut self, dt: f32, alerts: Vec<Alert>, b: &Body, ring: Option<f32>, calm: bool) {
         if !self.on() { *self = Link { strength: self.strength, ..Default::default() }; return; }
-        for m in moments {
-            match m {
-                Moment::Shape(dh) if calm || dh.abs() < 10.0 => {}
-                Moment::Shape(dh) => {
-                    // opening pushes the water; closing only lets it settle
-                    let k = (dh.abs() / 160.0).min(1.0);
-                    let amp = (4.0 + 11.0 * k) * if dh > 0.0 { 1.0 } else { 0.45 };
-                    self.wave(b, b.cx, b.half * 0.8, amp, WHITE, 0.24 + 0.26 * k, 0.05);
-                }
-                Moment::Drop(x) => if !calm { self.wave(b, x, 8.0, 5.0, WHITE, 0.28, 0.10); },
-                Moment::Alert(a) => self.alert(&a, b, calm),
-            }
-        }
+        for a in alerts { self.alert(&a, b, calm); }
 
         for w in &mut self.waves { w.age += dt; }
         self.waves.retain(|w| w.age < WAVE_LIFE);
@@ -161,9 +139,9 @@ impl Link {
             Kind::Battery => (7.0, 0.34),
             _ => (11.0, 0.52),
         };
-        self.wave(b, b.cx, b.half * 0.8, amp, a.tint, light, 0.05);
+        self.wave(b, amp, a.tint, light, 0.05);
         // a headset connects: a second, softer one answers
-        if a.kind == Kind::Audio { self.wave(b, b.cx, b.half * 0.8, amp * 0.6, a.tint, light * 0.6, 0.30); }
+        if a.kind == Kind::Audio { self.wave(b, amp * 0.6, a.tint, light * 0.6, 0.30); }
     }
 
     /// Constants for one screen (rectangle in screen px). `trans`: its transition, from 1 to 0.
@@ -218,13 +196,13 @@ mod tests {
     const S: RECT = RECT { left: 0, top: 0, right: 2880, bottom: 1800 };
     fn body(h: f32) -> Body { Body { cx: 1440.0, half: 80.0, h: h * 2.0, r: 20.0, edge: 0.0, bottom: false, scale: 2.0 } }
     fn run(l: &mut Link, secs: f32, b: &Body, ring: Option<f32>) { for _ in 0..(secs * 60.0) as i32 { l.update(1.0 / 60.0, Vec::new(), b, ring, false); } }
-    fn alert(kind: Kind, tint: Rgb, trail: Trail) -> Vec<Moment> { vec![Moment::Alert(Alert::new(kind, "x", Sym::Bell, tint, "").trail(trail))] }
+    fn alert(kind: Kind, tint: Rgb, trail: Trail) -> Vec<Alert> { vec![Alert::new(kind, "x", Sym::Bell, tint, "").trail(trail)] }
 
     #[test]
     fn everything_calms_down() {
         let mut l = Link { strength: 1.0, ..Default::default() };
         let b = body(5.0);
-        l.update(0.016, vec![Moment::Shape(160.0), Moment::Drop(1500.0)], &b, None, false);
+        l.update(0.016, alert(Kind::Drives, BLUE, Trail::None), &b, None, false);
         l.update(0.016, alert(Kind::Battery, GREEN, Trail::Battery { pct: 80, charging: true }), &b, None, false);
         run(&mut l, 1.7, &b, Some(1.0));
         let u = l.frame(&S, &b, 0.0);
@@ -272,9 +250,20 @@ mod tests {
     }
 
     #[test]
+    fn opening_makes_no_wave() {
+        let mut l = Link { strength: 1.0, ..Default::default() };
+        for h in [5.0, 60.0, 168.0, 168.0, 90.0, 5.0] {
+            run(&mut l, 0.1, &body(h), None);
+            assert!(l.waves.is_empty());
+        }
+        run(&mut l, 0.1, &body(5.0), None);
+        assert!(!l.moving() && l.frame(&S, &body(5.0), 0.0).link[3] == 0.0);
+    }
+
+    #[test]
     fn off_means_off() {
         let mut l = Link::default();
-        l.update(0.016, vec![Moment::Shape(160.0)], &body(100.0), Some(1.0), false);
+        l.update(0.016, alert(Kind::Drives, BLUE, Trail::None), &body(100.0), Some(1.0), false);
         assert!(!l.moving() && l.frame(&S, &body(100.0), 0.5).link[3] == 0.0);
     }
 }

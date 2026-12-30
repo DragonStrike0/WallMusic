@@ -844,8 +844,8 @@ impl App {
         }
         let was = self.link.moving();
         self.link.strength = if self.cfg.card.visible { self.cfg.island.link.clamp(0.0, 2.0) } else { 0.0 };
-        let (moments, body) = (self.island.take_moments(), self.island.body());
-        self.link.update(dt, moments, &body, self.island.ringing(), self.island.is_calm());
+        let (alerts, body) = (self.island.take_announced(), self.island.body());
+        self.link.update(dt, alerts, &body, self.island.ringing(), self.island.is_calm());
         if !was && self.link.moving() { self.next_frame = now; } // the wallpaper may be idling
 
         // A newly chosen effect finished compiling in the background: crossfade to it.
