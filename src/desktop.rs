@@ -219,6 +219,23 @@ pub fn foreground_fullscreen(m: &RECT, own: HWND) -> bool {
     }
 }
 
+/// Hides Windows' own volume popup while the island shows the volume. It is a small window of Explorer, of the
+/// same class as Alt+Tab (which covers the screen); Explorer shows it again by itself at the next change.
+pub fn hide_volume_popup(m: &RECT) {
+    unsafe {
+        let mut prev = HWND::default();
+        for _ in 0..20 {
+            let Ok(h) = FindWindowExW(None, prev, w!("XamlExplorerHostIslandWindow"), None) else { return };
+            if h.is_invalid() { return; }
+            prev = h;
+            let mut r = RECT::default();
+            if !IsWindowVisible(h).as_bool() || GetWindowRect(h, &mut r).is_err() { continue; }
+            let small = (r.right - r.left) * 2 < m.right - m.left && (r.bottom - r.top) * 4 < m.bottom - m.top;
+            if small { let _ = ShowWindowAsync(h, SW_HIDE); }
+        }
+    }
+}
+
 /// Make Explorer redraw the normal wallpaper after we leave.
 pub fn refresh_wallpaper() {
     unsafe {

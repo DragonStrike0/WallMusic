@@ -117,11 +117,13 @@ fn time_str(s: f64) -> String {
 // ---------------------------------------------------------------- volume notifications
 
 #[implement(IAudioEndpointVolumeCallback)]
-struct VolumeWatch { changes: Arc<AtomicU32> }
+struct VolumeWatch { changes: Arc<AtomicU32>, hwnd: isize }
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeWatch_Impl {
     fn OnNotify(&self, _data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
         self.changes.fetch_add(1, Ordering::Relaxed);
+        // react at once, even at rest
+        unsafe { let _ = PostMessageW(HWND(self.hwnd as _), WM_APP + 3, WPARAM(0), LPARAM(0)); }
         Ok(())
     }
 }
@@ -133,7 +135,7 @@ struct Volume {
 }
 
 impl Volume {
-    fn open(changes: &Arc<AtomicU32>) -> Option<Volume> {
+    fn open(changes: &Arc<AtomicU32>, hwnd: HWND) -> Option<Volume> {
         unsafe {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
             let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
@@ -141,7 +143,7 @@ impl Volume {
             let device = id.to_string().unwrap_or_default();
             CoTaskMemFree(Some(id.0 as _));
             let ep: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
-            let cb: IAudioEndpointVolumeCallback = VolumeWatch { changes: changes.clone() }.into();
+            let cb: IAudioEndpointVolumeCallback = VolumeWatch { changes: changes.clone(), hwnd: hwnd.0 as isize }.into();
             ep.RegisterControlChangeNotify(&cb).ok()?;
             Some(Volume { ep, cb, device })
         }
@@ -177,6 +179,8 @@ pub struct Island {
     cover: Option<ID2D1Bitmap>,
     vol_changes: Arc<AtomicU32>,
     vol_seen: u32,
+    /// Last volume change shown here: Windows' popup is hidden for a moment
+    vol_at: Option<Instant>,
     volume: Option<Volume>,
     pub vol: f32,
     muted: bool,
@@ -287,6 +291,7 @@ unsafe extern "system" fn island_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             DefWindowProcW(h, msg, wp, lp)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        m if m == WM_APP + 3 => { crate::app::wake_island(); LRESULT(0) }
         m if m == WM_APP + 2 && TEST_MOUSE.load(Ordering::Relaxed) >= 0 => { TEST_MOUSE.store(lp.0, Ordering::Relaxed); LRESULT(0) }
         _ => DefWindowProcW(h, msg, wp, lp),
     }
@@ -350,12 +355,12 @@ impl Island {
             let fonts = Fonts::new(&dwrite, fonts_coll.as_ref(), &cfg.text);
 
             let vol_changes = Arc::new(AtomicU32::new(0));
-            let volume = Volume::open(&vol_changes);
+            let volume = Volume::open(&vol_changes, hwnd);
             let r = rest(false);
             let accent = [0.31, 0.47, 0.78];
             let mut isl = Island {
                 hwnd, dc, dib, old_bmp, rt, factory, dwrite, fonts_coll, fonts, cover: None,
-                vol_seen: vol_changes.load(Ordering::Relaxed), vol_changes, volume, vol: 0.0, muted: false, scale, dpi, mon, area, opts: cfg.island.clone(), last_th: 0.0,
+                vol_seen: vol_changes.load(Ordering::Relaxed), vol_at: None, vol_changes, volume, vol: 0.0, muted: false, scale, dpi, mon, area, opts: cfg.island.clone(), last_th: 0.0,
                 line: accent, line_t: accent,
                 queue: Queue::default(), page: None, view: View::Rest, calm: calm(), full_since: None, dwell: None, leave: None, grace: None, hover_off: false, ghost: false, invited: false, through: false, ghost_a: 1.0,
                 gw: Spring::new(r.w), gh: Spring::new(r.h), gr: Spring::new(r.r), gs: Spring::new(r.s), grow: false, tgt_h: REST_H,
@@ -423,7 +428,7 @@ impl Island {
         let cur = Volume::default_device();
         if cur.is_some() && cur != self.volume.as_ref().map(|v| v.device.clone()) {
             self.volume = None;
-            self.volume = Volume::open(&self.vol_changes);
+            self.volume = Volume::open(&self.vol_changes, self.hwnd);
             self.vol_seen = self.vol_changes.load(Ordering::Relaxed);
             self.read_volume();
         }
@@ -815,8 +820,13 @@ impl Island {
         if n != self.vol_seen {
             self.vol_seen = n;
             self.read_volume();
+            if self.opts.pop_on_volume { self.vol_at = Some(now); }
             if self.opts.pop_on_volume && self.press == Hit::None { self.queue.push(What::Volume, now, self.page.is_some()); }
         }
+
+        // It comes a few ms after the change, or alone when the volume is already at the end of its range.
+        let since = self.vol_at.map_or(f32::MAX, |t| now.duration_since(t).as_secs_f32());
+        if since < 3.0 && self.opts.hide_windows_volume { crate::desktop::hide_volume_popup(&self.mon); }
 
         let mut held = false;
         if self.demo.is_some() { self.play_demo(); } else { held = self.follow_mouse(now); }
@@ -836,7 +846,7 @@ impl Island {
             || self.a.iter().chain([&self.cov_a, &self.ghost_a, &self.drop.a, &self.hist_t]).any(|a| *a > 0.002 && *a < 0.998)
             || self.lyric_t < 1.0 || self.alert_t < 1.0 || self.dwell.is_some()
             || !self.drop.p.settled_unit() || self.alert.as_ref().map_or(false, |a| a.at.elapsed() < Duration::from_millis(1200));
-        if moving { Duration::from_millis(8) }
+        if moving || since < 0.3 { Duration::from_millis(8) }
         else if self.roll_t < 1.0 { Duration::from_millis(16) } // digits, every second: small, so cheaper
         else if self.view != View::Rest || self.playing { Duration::from_millis(33) } // the line breathes with the bass
         else { Duration::from_millis(50) }

@@ -57,6 +57,8 @@ pub struct IslandCfg {
     pub show_volume: bool,
     pub pop_on_track: bool,
     pub pop_on_volume: bool,
+    /// Hide Windows' own volume popup while the island shows the volume
+    pub hide_windows_volume: bool,
     /// Keep the pill (cover and equaliser) while music plays, instead of the thin line
     pub compact: bool,
     /// Sound at the end of the timer
@@ -87,7 +89,7 @@ impl Default for Events {
 impl Default for IslandCfg {
     fn default() -> Self {
         Self { position: "top".into(), screen: "primary".into(), scale: 1.0, opacity: 1.0, open_delay_ms: 150,
-               show_lyrics: true, show_times: true, show_volume: true, pop_on_track: true, pop_on_volume: true,
+               show_lyrics: true, show_times: true, show_volume: true, pop_on_track: true, pop_on_volume: true, hide_windows_volume: true,
                compact: false, timer_sound: true, events: Events::default() }
     }
 }

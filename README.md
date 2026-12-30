@@ -92,6 +92,7 @@ Exemple : `"effects": { "ribbon": { "count": 8, "speed": 0.7 }, "nebula": { "zoo
 | `island.open_delay_ms` | Temps de survol avant l'ouverture (150 par défaut) |
 | `island.show_lyrics` / `show_times` / `show_volume` | Éléments affichés dans l'encoche ouverte |
 | `island.pop_on_track` / `pop_on_volume` | Ouvertures automatiques : nouveau morceau, changement de volume |
+| `island.hide_windows_volume` | Masque la fenêtre de volume de Windows quand l'encoche montre le volume (`true` par défaut) |
 | `island.compact` | Garde une pastille (pochette, égaliseur) pendant la musique, à la place du trait (`false` par défaut) |
 | `island.timer_sound` | Sonnerie à la fin du minuteur |
 | `island.events.*` | Événements montrés : `battery`, `audio`, `privacy`, `network`, `drives`, `downloads` (activés), `caps_lock`, `notifications` (désactivés) |

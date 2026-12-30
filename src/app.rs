@@ -146,6 +146,11 @@ pub fn tick() {
     APP.with(|a| if let Ok(mut g) = a.try_borrow_mut() { if let Some(app) = g.as_mut() { app.step(); } });
 }
 
+/// Something happened that the island shows: don't wait for its next tick.
+pub fn wake_island() {
+    APP.with(|a| if let Ok(mut g) = a.try_borrow_mut() { if let Some(app) = g.as_mut() { app.next_card = Instant::now(); } });
+}
+
 /// Mouse messages of the island window (called from its window procedure).
 pub fn island_event(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     APP.with(|a| {
@@ -459,6 +464,7 @@ impl App {
             add(s, 612, "Réglage du volume", o.show_volume);
             add(s, 613, "Montrer chaque nouveau morceau", o.pop_on_track);
             add(s, 614, "Montrer les changements de volume", o.pop_on_volume);
+            add(s, 617, "Masquer la fenêtre de volume de Windows", o.hide_windows_volume);
             add(s, 615, "Suivre l'écran de la souris", o.screen == "mouse");
             let s = sub("Événements de l'encoche");
             for (i, (label, on)) in event_list(&mut o.events.clone()).into_iter().enumerate() { add(s, 620 + i, label, *on); }
@@ -530,7 +536,7 @@ impl App {
             631 => self.island.cancel_timer(),
             632 => { self.cfg.island.timer_sound = !self.cfg.island.timer_sound; self.save_cfg(); }
             640..=649 if id - 640 < TIMERS.len() => self.island.start_timer(TIMERS[id - 640] as f64 * 60.0),
-            610..=616 => {
+            610..=617 => {
                 let o = &mut self.cfg.island;
                 match id {
                     610 => o.show_lyrics = !o.show_lyrics,
@@ -539,6 +545,7 @@ impl App {
                     613 => o.pop_on_track = !o.pop_on_track,
                     614 => o.pop_on_volume = !o.pop_on_volume,
                     616 => o.compact = !o.compact,
+                    617 => o.hide_windows_volume = !o.hide_windows_volume,
                     _ => o.screen = if o.screen == "mouse" { "primary".into() } else { "mouse".into() },
                 }
                 self.save_cfg();

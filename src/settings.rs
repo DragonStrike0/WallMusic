@@ -29,7 +29,7 @@ const ID_ISL_SHOW: i32 = 50;
 const ID_ISL_POS: i32 = 51;
 const ID_ISL_SCALE: i32 = 52;
 const ID_ISL_OPACITY: i32 = 53;
-const ID_ISL_CHECKS: i32 = 90; // 90..96
+const ID_ISL_CHECKS: i32 = 90; // 90..97
 const ID_LYR: i32 = 60;
 const ID_LYR_WALL: i32 = 61;
 const ID_LYR_SIZE: i32 = 62;
@@ -55,9 +55,9 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
 
 const POSITIONS: [(&str, &str); 4] = [("top", "En haut au centre"), ("top-left", "En haut à gauche"), ("top-right", "En haut à droite"), ("bottom", "En bas au centre")];
-const ISLAND_CHECKS: [&str; 7] = ["Paroles dans l'encoche", "Temps écoulé / restant", "Réglage du volume",
+const ISLAND_CHECKS: [&str; 8] = ["Paroles dans l'encoche", "Temps écoulé / restant", "Réglage du volume",
                                   "Montrer chaque nouveau morceau", "Montrer les changements de volume", "Suivre l'écran de la souris",
-                                  "Garder la pastille pendant la musique"];
+                                  "Garder la pastille pendant la musique", "Masquer la fenêtre de volume de Windows"];
 const EVENT_CHECKS: [&str; 9] = ["Batterie et chargeur", "Casque et sortie audio", "Micro et caméra utilisés", "Connexion Internet",
                                  "Clés USB et disques", "Téléchargements terminés", "Verrouillage majuscules",
                                  "Notifications de Windows (texte affiché)", "Son à la fin du minuteur"];
@@ -225,14 +225,14 @@ unsafe fn build(h: HWND, font: HFONT, dpi: u32, max_hz: u32) {
     // Middle column
     let x = 368;
     let mut y = 10;
-    group("Encoche", x, y, 326);
+    group("Encoche", x, y, 350);
     check("Afficher l'encoche", ID_ISL_SHOW, x, y + 22);
     let pos: Vec<&str> = POSITIONS.iter().map(|p| p.1).collect();
     label("Position", 0, x, y + 54); combo(ID_ISL_POS, &pos, x, y + 52);
     label("Taille", 0, x, y + 86); slider(ID_ISL_SCALE, x, y + 84);
     label("Opacité", 0, x, y + 118); slider(ID_ISL_OPACITY, x, y + 116);
     for (i, t) in ISLAND_CHECKS.iter().enumerate() { check(t, ID_ISL_CHECKS + i as i32, x, y + 148 + i as i32 * 24); }
-    y += 336;
+    y += 360;
     group("Paroles", x, y, 118);
     check("Paroles synchronisées", ID_LYR, x, y + 22);
     check("Sur le fond d'écran", ID_LYR_WALL, x, y + 48);
@@ -288,7 +288,7 @@ unsafe fn fill(h: HWND, cfg: &Config) {
     set_sel(ID_ISL_POS, POSITIONS.iter().position(|p| p.0 == o.position).unwrap_or(0));
     set_slider(ID_ISL_SCALE, o.scale);
     set_slider(ID_ISL_OPACITY, o.opacity);
-    for (i, on) in [o.show_lyrics, o.show_times, o.show_volume, o.pop_on_track, o.pop_on_volume, o.screen == "mouse", o.compact].into_iter().enumerate() {
+    for (i, on) in [o.show_lyrics, o.show_times, o.show_volume, o.pop_on_track, o.pop_on_volume, o.screen == "mouse", o.compact, o.hide_windows_volume].into_iter().enumerate() {
         set_check(ID_ISL_CHECKS + i as i32, on);
     }
     let e = &o.events;
@@ -367,7 +367,7 @@ unsafe fn on_change(h: HWND, id: i32) {
             ID_ISL_POS => c.island.position = POSITIONS[sel(id).min(POSITIONS.len() - 1)].0.into(),
             ID_ISL_SCALE => c.island.scale = val(id),
             ID_ISL_OPACITY => c.island.opacity = val(id),
-            i if (ID_ISL_CHECKS..ID_ISL_CHECKS + 7).contains(&i) => {
+            i if (ID_ISL_CHECKS..ID_ISL_CHECKS + 8).contains(&i) => {
                 let on = checked(i);
                 let o = &mut c.island;
                 match i - ID_ISL_CHECKS {
@@ -377,6 +377,7 @@ unsafe fn on_change(h: HWND, id: i32) {
                     3 => o.pop_on_track = on,
                     4 => o.pop_on_volume = on,
                     6 => o.compact = on,
+                    7 => o.hide_windows_volume = on,
                     _ => o.screen = if on { "mouse".into() } else { "primary".into() },
                 }
             }
